@@ -308,12 +308,6 @@ export default defineConfig(({ mode }) => {
           rewrite: path => path.replace(/^\/api\/pref/, ''),
           secure: true,
         },
-        '/api/coinbase': {
-          target: 'https://api.coinbase.com',
-          changeOrigin: true,
-          rewrite: path => path.replace(/^\/api\/coinbase/, ''),
-          secure: true,
-        },
       },
     },
     build: {
