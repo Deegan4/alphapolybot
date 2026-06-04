@@ -150,6 +150,10 @@ export interface AppSettingsState {
   dualSideMakerOnly: boolean
   dualSideMaxCombinedAsk: number
   dualSideRequireBothLegs: boolean
+  dualSide5mArbEnabled: boolean          // Independent 5m resolution arb scanner
+  dualSide5mMaxCombinedAsk: number       // Tighter threshold for 5m (default 0.98)
+  dualSide5mScanIntervalMs: number       // Scan frequency (default 5000ms)
+  dualSide5mFillTimeoutMs: number        // Shorter fill timeout for 5m (default 15s)
 
   // BTC Maker Mode (avoid taker fees by placing GTC+postOnly limit orders)
   btcFiveMinMakerMode: boolean
@@ -222,6 +226,9 @@ export interface AppSettingsState {
   // Liquidation Heatmap — predictive cascade detection via Moon Dev API
   moondevApiKey: string               // API key from moondev.com
   relayerApiKey: string               // Polymarket relayer API key (gasless merges)
+  prefApiKey: string                  // Preference (pref.trade) MCP API key — pref_agent_*
+  coinbaseApiKeyName: string          // Coinbase CDP API key name (organizations/.../apiKeys/...)
+  coinbaseApiPrivateKey: string       // Coinbase CDP EC private key (PEM) — non-persisted
   liqHeatmapEnabled: boolean          // toggle heatmap polling
   liqHeatmapMinScore: number          // min cascade risk score to trigger pre-positioning (0-1)
   liqHeatmapTradeSize: number         // USD per predictive trade
@@ -249,6 +256,21 @@ export interface AppSettingsState {
   weatherMinLiquidity: number              // min $ liquidity to consider a market
   weatherScanIntervalMs: number            // scan frequency (ms)
   weatherLocations: string[]               // NWS grid point city codes
+
+  // ─── Fade Impulse Strategy (polyrec-style contrarian) ─────
+  fadeImpulseEnabled: boolean              // toggle strategy
+  fadeImpulseTradeSize: number             // USD per side ($1 CLOB minimum)
+  fadeImpulseFavoriteMultiplier: number    // favorite gets N× underdog size
+  fadeImpulseMaxBudgetPerMarket: number    // max invested per 5m/15m window
+  fadeImpulseStopLoss: number             // unrealized drawdown limit ($)
+  fadeImpulsePriceThresh: number          // ask price change trigger
+  fadeImpulseLatDirThresh: number         // lat_dir_norm × 1000 trigger
+  fadeImpulseVolSpikeThresh: number       // volume spike ratio trigger
+  fadeImpulseMaxSpread: number            // combined ask gate
+  fadeImpulseLimitOffset: number          // underdog limit offset below ask
+  fadeImpulseMinDepth: number             // min 5-level depth on each side
+  fadeImpulseCooldownMs: number           // ms between entries on same market
+  fadeImpulseDurations: Array<'5m' | '15m'>  // which window durations to scan
 }
 
 interface SettingsStore extends AppSettingsState {
@@ -410,6 +432,9 @@ interface SettingsStore extends AppSettingsState {
   setLiqPreferredDuration: (d: '5m' | '15m') => void
   setMoondevApiKey: (key: string) => void
   setRelayerApiKey: (key: string) => void
+  setPrefApiKey: (key: string) => void
+  setCoinbaseApiKeyName: (name: string) => void
+  setCoinbaseApiPrivateKey: (key: string) => void
   setLiqHeatmapEnabled: (enabled: boolean) => void
   setLiqHeatmapMinScore: (score: number) => void
   setLiqHeatmapTradeSize: (size: number) => void
@@ -436,12 +461,28 @@ interface SettingsStore extends AppSettingsState {
   setWeatherMinLiquidity: (min: number) => void
   setWeatherScanIntervalMs: (ms: number) => void
   setWeatherLocations: (locations: string[]) => void
+
+  // Fade Impulse
+  setFadeImpulseEnabled: (enabled: boolean) => void
+  setFadeImpulseTradeSize: (size: number) => void
+  setFadeImpulseFavoriteMultiplier: (mult: number) => void
+  setFadeImpulseMaxBudgetPerMarket: (budget: number) => void
+  setFadeImpulseStopLoss: (sl: number) => void
+  setFadeImpulsePriceThresh: (thresh: number) => void
+  setFadeImpulseLatDirThresh: (thresh: number) => void
+  setFadeImpulseVolSpikeThresh: (thresh: number) => void
+  setFadeImpulseMaxSpread: (spread: number) => void
+  setFadeImpulseLimitOffset: (offset: number) => void
+  setFadeImpulseMinDepth: (depth: number) => void
+  setFadeImpulseCooldownMs: (ms: number) => void
+  setFadeImpulseDurations: (durations: Array<'5m' | '15m'>) => void
+
   resetSettings: () => void
 }
 
 const DEFAULT_SETTINGS: AppSettingsState = {
-  dryRun: false, // Live trading — $20 bankroll config (v66)
-  pennyTraderMode: false,  // Kelly sizing for proportional bets on $20 bankroll
+  dryRun: false, // Live trading — $5 bankroll config (v68)
+  pennyTraderMode: false,  // Kelly sizing for proportional bets on $5 bankroll
   paperBalance: 1_000,     // $1,000 starting paper balance for dry-run
   openRouterApiKey: '',
   llmProvider: 'ollama',
@@ -450,16 +491,16 @@ const DEFAULT_SETTINGS: AppSettingsState = {
   ollamaSecondaryModel: '',
   enableNotifications: true,
   enableSoundAlerts: false,
-  dailyLossLimit: 3,       // $3/day — 15% of $20, ~6.6 losing days of runway
-  weeklyLossLimit: 6,      // $6/week — 30% of $20, survive 3 bad weeks
-  maxTradesPerHour: 15,    // Fewer trades = less variance on $20
-  consecutiveFailureLimit: 3, // Tight circuit breaker
-  minBalanceForTrade: 3,   // $3 floor — 15% of $20, stop before bankroll too thin
+  dailyLossLimit: 1.50,    // $1.50/day — 30% of $5, survives 2 $1 losses before halt
+  weeklyLossLimit: 3,      // $3/week — 60% of $5, survive 2 bad days
+  maxTradesPerHour: 6,     // Fewer trades = less variance on $5
+  consecutiveFailureLimit: 3, // Allow 3 consecutive losses before circuit break
+  minBalanceForTrade: 1,   // $1 floor — CLOB minimum, stop before bankroll too thin
   riskManagementEnabled: true,
   maxAssetExposure: 0,         // 0 = use dynamic correlation-aware caps (60%/45%/35%). Set 0.01–1.0 to override.
   gtcFallbackEnabled: true,
   gtcExpiryMinutes: 5,
-  kellyFraction: 0.15,     // 15% Kelly — conservative on $20 bankroll
+  kellyFraction: 0.10,     // 10% Kelly — ultra-conservative on $5 bankroll
   fwTradeSize: 1,           // $1 minimum — FW is taker (fees eat edge, keep small)
   fwMinProfitBps: 30,
   fwEnableCrossMarket: false,
@@ -474,10 +515,10 @@ const DEFAULT_SETTINGS: AppSettingsState = {
   btcEnable4h: true,       // 4hr ON — longer hold but higher payout asymmetry
   btcEnableDaily: false,   // Daily windows (opt-in)
   btcEnable9pm: false,  // 9PM ET daily events (disabled by default — opt-in)
-  btcTradeSize: 1.50,        // $1.50 per trade = 7.5% of $20 bankroll
+  btcTradeSize: 1.00,        // $1.00 per trade = 20% of $5 bankroll (CLOB minimum)
   btcUseKellySizing: true,
-  btcMinConfidence: 0.50,    // Higher conviction only — fewer trades, better hit rate
-  btcMaxEntryPrice: 0.48,    // Buy below 48c — better payout asymmetry on resolution
+  btcMinConfidence: 0.55,    // Higher conviction — can't afford speculative trades on $5
+  btcMaxEntryPrice: 0.45,    // Buy below 45c — maximum payout asymmetry on resolution
   btcMinEntryPrice: 0.10,    // Low floor — only reject extreme long-shots
   btcMinWindowRemaining: 120, // 2 min before resolution
   btcStopLossPercent: 0.95,  // Effectively disabled — hold to resolution
@@ -487,7 +528,7 @@ const DEFAULT_SETTINGS: AppSettingsState = {
   btcRsiFilterEnabled: true,      // Reduce confidence on overbought/oversold
   btcUseLLMConfirmation: false,   // Off by default — pure mechanical speed (enable if Ollama running)
   btcLLMModel: 'plutus',
-  btcMinEdgeOverMarket: 0.07,    // Need 7% edge above market price to trade (wider safety margin on $20)
+  btcMinEdgeOverMarket: 0.10,    // Need 10% edge above market price — ultra-selective on $5 bankroll
   btcUseLLMFusion: false,        // LLM fusion (opt-in, takes priority over confirmation)
   btcLLMFusionWeight: 0.30,      // 70% mechanical / 30% LLM
   btcLLMFusionPreFilter: 0.30,   // Skip LLM call if mechanical confidence < 30%
@@ -497,7 +538,7 @@ const DEFAULT_SETTINGS: AppSettingsState = {
   btcCvdEnabled: true,           // CVD divergence — free signal from tick data, improves BTC signal quality
   btcCrossExchangeEnabled: true,  // Cross-exchange price confirmation via Crypto.com
   btcCrossExchangeMaxDivergencePct: 0.15, // Skip trade if Binance vs Crypto.com diverge >0.15%
-  aggressiveMode: true,  // Aggressive — maker-only strategies on $20 bankroll
+  aggressiveMode: true,  // Aggressive — maker-only strategies on $5 bankroll
   llmWebSearchEnabled: false,
   microMinCompositeSignal: 0.4,
   microMinSignalConfidence: 0.5,
@@ -541,11 +582,15 @@ const DEFAULT_SETTINGS: AppSettingsState = {
   mrTakeProfitPercent: 0.02,
   mrMaxHoldMs: 3_600_000,
   dualSideEnabled: true,     // ON — maker-only, 0% fees + rebates
-  dualSideTradeSize: 1.50,   // $1.50 per leg — dual-side YES+NO ($3 total = 15% of $20)
+  dualSideTradeSize: 1.00,   // $1.00 per leg — dual-side YES+NO ($2 total = 40% of $5)
   dualSideBiasRatio: 0.50,
   dualSideMakerOnly: true,
-  dualSideMaxCombinedAsk: 0.990,  // Tighter — YES+NO ask sum must be < 99c for guaranteed profit
+  dualSideMaxCombinedAsk: 0.995,  // Relaxed — YES+NO ask sum < 99.5c (maker 0% fees makes thin margins viable)
   dualSideRequireBothLegs: true,
+  dualSide5mArbEnabled: true,     // 5m resolution arb — buy both sides when combined < threshold, wait for resolution
+  dualSide5mMaxCombinedAsk: 0.98, // Tighter — need both asks < 49c each for guaranteed profit after any slippage
+  dualSide5mScanIntervalMs: 5_000, // 5s scan cycle (5m windows = need fast discovery)
+  dualSide5mFillTimeoutMs: 15_000, // 15s fill timeout (5m window = can't wait long)
   btcFiveMinMakerMode: true,     // 5m maker mode ON by default — eliminates dynamic taker fees (up to 1.56%)
   btcFifteenMinMakerMode: true,  // 15m maker mode ON by default — eliminates dynamic taker fees
   btcHourlyMakerMode: true,      // Hourly maker mode ON — 0% fees via GTC+postOnly
@@ -553,8 +598,8 @@ const DEFAULT_SETTINGS: AppSettingsState = {
   llmOrderMode: 'GTD',           // GTD-first: fill as maker (0% fees). FOK = legacy taker mode.
   microOrderMode: 'GTD',         // GTD-first with 60s expiry matching signal decay.
   gabagoolEnabled: true,           // ON — guaranteed merge profit, 0% maker fees
-  gabagoolMaxExposure: 5,        // $5 max per window (25% of $20)
-  gabagoolOrderSize: 1.50,       // $1.50 per individual maker order
+  gabagoolMaxExposure: 2,        // $2 max per window (40% of $5)
+  gabagoolOrderSize: 1.00,       // $1.00 per individual maker order (CLOB minimum)
   gabagoolCheapnessThreshold: 0.46, // buy when ask < 46c (wider margin for guaranteed profit)
   gabagoolMaxImbalance: 0.20,    // 20% qty imbalance cap
   gabagoolMinProfitMargin: 0.96, // target pair cost < 96c (4% profit margin instead of 2%)
@@ -568,7 +613,7 @@ const DEFAULT_SETTINGS: AppSettingsState = {
   impulseThreshold: 150,         // $150 BTC move to trigger (more aggressive)
   impulseConfirmationMs: 1000,   // 1s snapback check
   impulseSnapbackPct: 0.50,      // abort if 50%+ retrace
-  impulseTradeSize: 1.50,        // $1.50 per impulse trade (scaled for $20)
+  impulseTradeSize: 1.00,        // $1.00 per impulse trade (CLOB min, stays OFF on $5)
   impulseCooldownMs: 10_000,     // 10s between trades
   impulsePreferredDuration: '1h' as const, // 1h = sweet spot (manageable fees)
   impulseOrderMode: 'fok' as const,        // FOK for instant fill
@@ -592,7 +637,7 @@ const DEFAULT_SETTINGS: AppSettingsState = {
   liqMaxThresholdUSD: 100_000,   // $100K max — above this, too chaotic
   liqWindowMs: 60_000,           // 60s rolling window
   liqCooldownMs: 120_000,        // 2 min between trades
-  liqTradeSize: 1.50,            // $1.50 per trade (scaled for $20)
+  liqTradeSize: 1.00,            // $1.00 per trade (CLOB min, stays OFF on $5)
   liqMaxAskPrice: 0.55,          // don't buy above 55c
   liqOrderExpiryMs: 45_000,      // 45s GTD expiry
   liqStopLossPct: 0.30,          // 30% SL
@@ -600,6 +645,9 @@ const DEFAULT_SETTINGS: AppSettingsState = {
   liqPreferredDuration: '5m' as const,
   moondevApiKey: '',
   relayerApiKey: '',
+  prefApiKey: '',
+  coinbaseApiKeyName: '',
+  coinbaseApiPrivateKey: '',
   liqHeatmapEnabled: false,          // opt-in: predictive cascade detection via Moon Dev API
   liqHeatmapMinScore: 0.5,           // min cascade risk score to trigger pre-positioning (0-1)
   liqHeatmapTradeSize: 1,            // $1 per predictive trade
@@ -619,7 +667,7 @@ const DEFAULT_SETTINGS: AppSettingsState = {
 
   // Hyperliquid Hedge — delta hedging for unpaired exposure
   hyperliquidHedgeEnabled: false,      // OFF by default — opt-in after validating HL connection
-  hyperliquidMaxHedgeUSD: 10,          // $10 max hedge — conservative for $20 bankroll
+  hyperliquidMaxHedgeUSD: 3,            // $3 max hedge — conservative for $5 bankroll
   hyperliquidHedgeCooldownMs: 5000,    // 5s between hedges
 
   // Weather Market Adapter — non-crypto market scanning
@@ -627,6 +675,21 @@ const DEFAULT_SETTINGS: AppSettingsState = {
   weatherMinLiquidity: 500,            // $500 min liquidity
   weatherScanIntervalMs: 60_000,       // 60s scan interval (weather markets are slow)
   weatherLocations: ['NYC', 'LAX', 'CHI'],
+
+  // Fade Impulse — polyrec-style contrarian, scaled for $5 bankroll
+  fadeImpulseEnabled: false,          // OFF until validated
+  fadeImpulseTradeSize: 1.00,         // $1 per side (CLOB minimum)
+  fadeImpulseFavoriteMultiplier: 1.0, // equal sizing at $5 bankroll (polyrec uses 1.0-1.5)
+  fadeImpulseMaxBudgetPerMarket: 2.00, // $2 max per 5m window (40% of bankroll = aggressive)
+  fadeImpulseStopLoss: -1.00,         // $1 max drawdown per market
+  fadeImpulsePriceThresh: 0.04,       // ask change trigger (polyrec medium = 0.05)
+  fadeImpulseLatDirThresh: 40,        // lat_dir_norm × 1000 (polyrec medium = 50)
+  fadeImpulseVolSpikeThresh: 2.5,     // volume spike ratio (polyrec medium = 3.0)
+  fadeImpulseMaxSpread: 1.015,        // combined ask gate (polyrec medium = 1.015)
+  fadeImpulseLimitOffset: 0.005,      // underdog limit offset (polyrec var2 = 0.005)
+  fadeImpulseMinDepth: 300,           // 5-level depth minimum (polyrec = 600, scaled down)
+  fadeImpulseCooldownMs: 30_000,      // 30s between entries
+  fadeImpulseDurations: ['5m', '15m'] as Array<'5m' | '15m'>,
 }
 
 export const useSettingsStore = create<SettingsStore>()(
@@ -981,6 +1044,10 @@ export const useSettingsStore = create<SettingsStore>()(
       setDualSideMakerOnly: (enabled: boolean) => set({ dualSideMakerOnly: enabled }),
       setDualSideMaxCombinedAsk: (max: number) => set({ dualSideMaxCombinedAsk: max }),
       setDualSideRequireBothLegs: (enabled: boolean) => set({ dualSideRequireBothLegs: enabled }),
+      setDualSide5mArbEnabled: (enabled: boolean) => set({ dualSide5mArbEnabled: enabled }),
+      setDualSide5mMaxCombinedAsk: (max: number) => set({ dualSide5mMaxCombinedAsk: max }),
+      setDualSide5mScanIntervalMs: (ms: number) => set({ dualSide5mScanIntervalMs: ms }),
+      setDualSide5mFillTimeoutMs: (ms: number) => set({ dualSide5mFillTimeoutMs: ms }),
       setBtcFiveMinMakerMode: (enabled: boolean) => set({ btcFiveMinMakerMode: enabled }),
       setBtcFifteenMinMakerMode: (enabled: boolean) => set({ btcFifteenMinMakerMode: enabled }),
       setBtcHourlyMakerMode: (enabled: boolean) => set({ btcHourlyMakerMode: enabled }),
@@ -1038,6 +1105,12 @@ export const useSettingsStore = create<SettingsStore>()(
         import('@/services/api/MoonDevClient').then(({ moonDevClient }) => moonDevClient.setApiKey(key)).catch(() => {})
       },
       setRelayerApiKey: (key: string) => set({ relayerApiKey: key }),
+      setPrefApiKey: (key: string) => {
+        set({ prefApiKey: key })
+        import('@/services/api/PrefClient').then(({ prefClient }) => prefClient.setApiKey(key)).catch(() => {})
+      },
+      setCoinbaseApiKeyName: (name: string) => set({ coinbaseApiKeyName: name }),
+      setCoinbaseApiPrivateKey: (key: string) => set({ coinbaseApiPrivateKey: key }),
       setLiqHeatmapEnabled: (enabled: boolean) => set({ liqHeatmapEnabled: enabled }),
       setLiqHeatmapMinScore: (score: number) => set({ liqHeatmapMinScore: score }),
       setLiqHeatmapTradeSize: (size: number) => set({ liqHeatmapTradeSize: size }),
@@ -1065,30 +1138,47 @@ export const useSettingsStore = create<SettingsStore>()(
       setWeatherScanIntervalMs: (ms: number) => set({ weatherScanIntervalMs: ms }),
       setWeatherLocations: (locations: string[]) => set({ weatherLocations: locations }),
 
+      // Fade Impulse
+      setFadeImpulseEnabled: (enabled: boolean) => set({ fadeImpulseEnabled: enabled }),
+      setFadeImpulseTradeSize: (size: number) => set({ fadeImpulseTradeSize: size }),
+      setFadeImpulseFavoriteMultiplier: (mult: number) => set({ fadeImpulseFavoriteMultiplier: mult }),
+      setFadeImpulseMaxBudgetPerMarket: (budget: number) => set({ fadeImpulseMaxBudgetPerMarket: budget }),
+      setFadeImpulseStopLoss: (sl: number) => set({ fadeImpulseStopLoss: sl }),
+      setFadeImpulsePriceThresh: (thresh: number) => set({ fadeImpulsePriceThresh: thresh }),
+      setFadeImpulseLatDirThresh: (thresh: number) => set({ fadeImpulseLatDirThresh: thresh }),
+      setFadeImpulseVolSpikeThresh: (thresh: number) => set({ fadeImpulseVolSpikeThresh: thresh }),
+      setFadeImpulseMaxSpread: (spread: number) => set({ fadeImpulseMaxSpread: spread }),
+      setFadeImpulseLimitOffset: (offset: number) => set({ fadeImpulseLimitOffset: offset }),
+      setFadeImpulseMinDepth: (depth: number) => set({ fadeImpulseMinDepth: depth }),
+      setFadeImpulseCooldownMs: (ms: number) => set({ fadeImpulseCooldownMs: ms }),
+      setFadeImpulseDurations: (durations: Array<'5m' | '15m'>) => set({ fadeImpulseDurations: durations }),
+
       setAggressiveMode: (enabled: boolean) => {
         console.log(`[Settings] Aggressive mode ${enabled ? 'ENABLED' : 'DISABLED'}`)
         set({ aggressiveMode: enabled })
 
         if (enabled) {
-          // ── $20 BANKROLL — MAKER-ONLY FOCUS ────────────────────────
+          // ── $5 BANKROLL — MAKER-ONLY SURVIVAL MODE ────────────────────────
           // Only 3 strategies ON — all maker (0% fees):
           // Gabagool (guaranteed merge profit), BTC Up/Down (8-factor signal),
           // Dual-Side Hedge (hedged positions). Everything else OFF.
+          // Every trade is $1 (CLOB minimum). Ultra-selective entries only.
 
           const riskConfig = {
-            dailyLossLimit: 3,         // $3/day — 15% of $20, ~6.6 losing days of runway
-            weeklyLossLimit: 6,        // $6/week — 30% of $20
-            maxTradesPerHour: 15,      // fewer trades = less variance
-            consecutiveFailureLimit: 3, // tight circuit breaker
+            dailyLossLimit: 1.50,      // $1.50/day — survives 2 $1 losses before halt
+            weeklyLossLimit: 3,        // $3/week — survive 2 bad days
+            maxTradesPerHour: 6,       // fewer trades = less variance
+            consecutiveFailureLimit: 3, // allow 3 consecutive losses before circuit break
           }
 
           set({
             pennyTraderMode: false,
 
-            // Risk limits — tuned for $20 bankroll
-            kellyFraction: 0.15,       // 15% Kelly — conservative at $20
+            // Risk limits — tuned for $5 bankroll
+            kellyFraction: 0.10,       // 10% Kelly — ultra-conservative at $5
             ...riskConfig,
             maxAssetExposure: 0,       // 0 = dynamic correlation-aware caps (60%/45%/35%)
+            minBalanceForTrade: 1,     // $1 floor — CLOB minimum
 
             // ── Crypto Up/Down (primary edge — maker 0% fee) ──
             btcEnableBtc: true,
@@ -1098,10 +1188,10 @@ export const useSettingsStore = create<SettingsStore>()(
             btcEnable15m: false,       // 15m OFF — noisy signal, 10% taker fee on 15m crypto markets
             btcEnableHourly: true,     // best edge/fee ratio with maker mode
             btcEnable4h: true,         // longer hold, higher payout asymmetry
-            btcTradeSize: 1.50,        // $1.50/trade = 7.5% of $20
-            btcMinConfidence: 0.50,    // higher conviction only
-            btcMaxEntryPrice: 0.48,    // tighter — buy below 48c for better payout asymmetry
-            btcMinEdgeOverMarket: 0.07, // 7% edge required (wider safety margin)
+            btcTradeSize: 1.00,        // $1.00/trade = 20% of $5 (CLOB minimum)
+            btcMinConfidence: 0.55,    // higher conviction — can't afford speculative trades
+            btcMaxEntryPrice: 0.45,    // tighter — buy below 45c for maximum payout asymmetry
+            btcMinEdgeOverMarket: 0.10, // 10% edge required — ultra-selective on $5
             btcEarlyExitEnabled: true,
             btcEarlyExitTPPercent: 0.15, // take profit at 15%
             btcMroEnabled: true,       // MRO oscillator for volume edge
@@ -1110,20 +1200,20 @@ export const useSettingsStore = create<SettingsStore>()(
             btcUseLLMConfirmation: false, // skip LLM — pure mechanical speed
             btcUseLLMFusion: false,
 
-            // ── MAKER STRATEGIES on $20 — smallest viable sizes ──
+            // ── MAKER STRATEGIES on $5 — CLOB minimum sizes ──
             gabagoolEnabled: true,     // guaranteed merge profit — keep ON
-            gabagoolMaxExposure: 5,    // $5 max per window (25% of $20)
-            gabagoolOrderSize: 1.50,   // $1.50 per order
+            gabagoolMaxExposure: 2,    // $2 max per window (40% of $5)
+            gabagoolOrderSize: 1.00,   // $1.00 per order (CLOB minimum)
             gabagoolCheapnessThreshold: 0.46, // tighter: buy below 46c
             gabagoolMinProfitMargin: 0.96, // 4% profit margin
             gabagoolDurations: ['1h', '4h'] as Array<'15m' | '1h' | '4h'>,
             dualSideEnabled: true,     // maker-only + rebates — keep ON
-            dualSideTradeSize: 1.50,   // $1.50 per leg ($3 total = 15% of bankroll)
-            dualSideMaxCombinedAsk: 0.990, // tighter guaranteed-profit gate
-            impulseEnabled: false,     // OFF — FOK taker pays fees, not viable on $20
-            impulseTradeSize: 1.50,
+            dualSideTradeSize: 1.00,   // $1.00 per leg ($2 total = 40% of bankroll)
+            dualSideMaxCombinedAsk: 0.995, // relaxed — maker 0% fees makes thin margins viable
+            impulseEnabled: false,     // OFF — FOK taker pays fees, not viable on $5
+            impulseTradeSize: 1.00,
             liqEnabled: false,         // OFF — less validated, preserve capital
-            liqTradeSize: 1.50,
+            liqTradeSize: 1.00,
 
             // ── ProjectFW (taker arb — only on wide spreads) ──
             fwMinProfitBps: 30,
@@ -1195,7 +1285,7 @@ export const useSettingsStore = create<SettingsStore>()(
     }),
     {
       name: 'alphapolybot-settings',
-      version: 67, // v67: HL hedge, weather adapter, copy trading wiring, per-category fees
+      version: 72, // v72: Coinbase Advanced Trade API client — CDP credentials (non-persisted)
       migrate: (persisted: unknown, version: number) => {
         const state = persisted as Record<string, unknown>
         if (version < 1) {
@@ -1790,6 +1880,60 @@ export const useSettingsStore = create<SettingsStore>()(
           if (state.weatherScanIntervalMs === undefined) state.weatherScanIntervalMs = 60_000
           if (state.weatherLocations === undefined) state.weatherLocations = ['NYC', 'LAX', 'CHI']
         }
+        if (version < 68) {
+          // v67→v68: $5 bankroll — CLOB minimum sizes, tuned risk limits
+          state.dailyLossLimit = 1.50
+          state.weeklyLossLimit = 3
+          state.maxTradesPerHour = 6
+          state.consecutiveFailureLimit = 3
+          state.minBalanceForTrade = 1
+          state.kellyFraction = 0.10
+          state.btcTradeSize = 1.00
+          state.btcMinConfidence = 0.55
+          state.btcMaxEntryPrice = 0.45
+          state.btcMinEdgeOverMarket = 0.10
+          state.gabagoolMaxExposure = 2
+          state.gabagoolOrderSize = 1.00
+          state.dualSideTradeSize = 1.00
+          state.dualSideMaxCombinedAsk = 0.995
+          state.impulseTradeSize = 1.00
+          state.impulseEnabled = false
+          state.liqTradeSize = 1.00
+          state.liqEnabled = false
+          state.hyperliquidMaxHedgeUSD = 3
+        }
+        if (version < 69) {
+          // v68→v69: 5m resolution arb mode for DualSide
+          if (state.dualSide5mArbEnabled === undefined) state.dualSide5mArbEnabled = true
+          if (state.dualSide5mMaxCombinedAsk === undefined) state.dualSide5mMaxCombinedAsk = 0.98
+          if (state.dualSide5mScanIntervalMs === undefined) state.dualSide5mScanIntervalMs = 5_000
+          if (state.dualSide5mFillTimeoutMs === undefined) state.dualSide5mFillTimeoutMs = 15_000
+        }
+        if (version < 70) {
+          // v69→v70: Fade Impulse strategy (polyrec-style contrarian)
+          if (state.fadeImpulseEnabled === undefined) state.fadeImpulseEnabled = false
+          if (state.fadeImpulseTradeSize === undefined) state.fadeImpulseTradeSize = 1.00
+          if (state.fadeImpulseFavoriteMultiplier === undefined) state.fadeImpulseFavoriteMultiplier = 1.0
+          if (state.fadeImpulseMaxBudgetPerMarket === undefined) state.fadeImpulseMaxBudgetPerMarket = 2.00
+          if (state.fadeImpulseStopLoss === undefined) state.fadeImpulseStopLoss = -1.00
+          if (state.fadeImpulsePriceThresh === undefined) state.fadeImpulsePriceThresh = 0.04
+          if (state.fadeImpulseLatDirThresh === undefined) state.fadeImpulseLatDirThresh = 40
+          if (state.fadeImpulseVolSpikeThresh === undefined) state.fadeImpulseVolSpikeThresh = 2.5
+          if (state.fadeImpulseMaxSpread === undefined) state.fadeImpulseMaxSpread = 1.015
+          if (state.fadeImpulseLimitOffset === undefined) state.fadeImpulseLimitOffset = 0.005
+          if (state.fadeImpulseMinDepth === undefined) state.fadeImpulseMinDepth = 300
+          if (state.fadeImpulseCooldownMs === undefined) state.fadeImpulseCooldownMs = 30_000
+          if (state.fadeImpulseDurations === undefined) state.fadeImpulseDurations = ['5m', '15m']
+        }
+        if (version < 71) {
+          // v70→v71: Preference (pref.trade) MCP integration
+          if (state.prefApiKey === undefined) state.prefApiKey = ''
+        }
+        if (version < 72) {
+          // v71→v72: Coinbase Advanced Trade API client
+          if (state.coinbaseApiKeyName === undefined) state.coinbaseApiKeyName = ''
+          if (state.coinbaseApiPrivateKey === undefined) state.coinbaseApiPrivateKey = ''
+        }
         return state as unknown as AppSettingsState
       },
       partialize: (state) => ({
@@ -1888,6 +2032,10 @@ export const useSettingsStore = create<SettingsStore>()(
         dualSideMakerOnly: state.dualSideMakerOnly,
         dualSideMaxCombinedAsk: state.dualSideMaxCombinedAsk,
         dualSideRequireBothLegs: state.dualSideRequireBothLegs,
+        dualSide5mArbEnabled: state.dualSide5mArbEnabled,
+        dualSide5mMaxCombinedAsk: state.dualSide5mMaxCombinedAsk,
+        dualSide5mScanIntervalMs: state.dualSide5mScanIntervalMs,
+        dualSide5mFillTimeoutMs: state.dualSide5mFillTimeoutMs,
         btcFiveMinMakerMode: state.btcFiveMinMakerMode,
         btcFifteenMinMakerMode: state.btcFifteenMinMakerMode,
         btcHourlyMakerMode: state.btcHourlyMakerMode,
@@ -1946,6 +2094,20 @@ export const useSettingsStore = create<SettingsStore>()(
         liqPreferredDuration: state.liqPreferredDuration,
         // moondevApiKey: NOT persisted — secrets must not persist in plain-text localStorage
         // relayerApiKey: NOT persisted — secrets must not persist in plain-text localStorage
+        // prefApiKey: NOT persisted — secrets must not persist in plain-text localStorage
+        // coinbaseApiKeyName: NOT persisted — secrets must not persist in plain-text localStorage
+        // coinbaseApiPrivateKey: NOT persisted — secrets must not persist in plain-text localStorage
+        maxAssetExposure: state.maxAssetExposure,
+        alertOnTrade: state.alertOnTrade,
+        alertOnError: state.alertOnError,
+        telegramChatId: state.telegramChatId,
+        hyperliquidHedgeEnabled: state.hyperliquidHedgeEnabled,
+        hyperliquidMaxHedgeUSD: state.hyperliquidMaxHedgeUSD,
+        hyperliquidHedgeCooldownMs: state.hyperliquidHedgeCooldownMs,
+        weatherScanEnabled: state.weatherScanEnabled,
+        weatherMinLiquidity: state.weatherMinLiquidity,
+        weatherScanIntervalMs: state.weatherScanIntervalMs,
+        weatherLocations: state.weatherLocations,
         liqHeatmapEnabled: state.liqHeatmapEnabled,
         liqHeatmapMinScore: state.liqHeatmapMinScore,
         liqHeatmapTradeSize: state.liqHeatmapTradeSize,
@@ -1960,6 +2122,20 @@ export const useSettingsStore = create<SettingsStore>()(
         orderFlowImbalanceEnabled: state.orderFlowImbalanceEnabled,
         orderFlowWindowMs: state.orderFlowWindowMs,
         feeGateEnabled: state.feeGateEnabled,
+        // Fade Impulse
+        fadeImpulseEnabled: state.fadeImpulseEnabled,
+        fadeImpulseTradeSize: state.fadeImpulseTradeSize,
+        fadeImpulseFavoriteMultiplier: state.fadeImpulseFavoriteMultiplier,
+        fadeImpulseMaxBudgetPerMarket: state.fadeImpulseMaxBudgetPerMarket,
+        fadeImpulseStopLoss: state.fadeImpulseStopLoss,
+        fadeImpulsePriceThresh: state.fadeImpulsePriceThresh,
+        fadeImpulseLatDirThresh: state.fadeImpulseLatDirThresh,
+        fadeImpulseVolSpikeThresh: state.fadeImpulseVolSpikeThresh,
+        fadeImpulseMaxSpread: state.fadeImpulseMaxSpread,
+        fadeImpulseLimitOffset: state.fadeImpulseLimitOffset,
+        fadeImpulseMinDepth: state.fadeImpulseMinDepth,
+        fadeImpulseCooldownMs: state.fadeImpulseCooldownMs,
+        fadeImpulseDurations: state.fadeImpulseDurations,
       }),
     }
   )

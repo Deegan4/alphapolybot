@@ -10,5 +10,8 @@ export default defineConfig({
   test: {
     globals: true,
     environment: 'jsdom',
+    // Keep test discovery within the working tree — ignore copies of the repo
+    // that live inside git worktrees under .claude/ (e.g. agent worktrees).
+    exclude: ['**/node_modules/**', '**/dist/**', '.claude/**'],
   },
 })

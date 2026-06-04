@@ -98,13 +98,13 @@ describe('settingsStore', () => {
       expect(state.enableSoundAlerts).toBe(false)
     })
 
-    it('has risk management defaults ($20 bankroll)', () => {
+    it('has risk management defaults ($5 bankroll)', () => {
       const state = useSettingsStore.getState()
-      expect(state.dailyLossLimit).toBe(3)
-      expect(state.weeklyLossLimit).toBe(6)
-      expect(state.maxTradesPerHour).toBe(15)
+      expect(state.dailyLossLimit).toBe(1.50)
+      expect(state.weeklyLossLimit).toBe(3)
+      expect(state.maxTradesPerHour).toBe(6)
       expect(state.consecutiveFailureLimit).toBe(3)
-      expect(state.minBalanceForTrade).toBe(3)
+      expect(state.minBalanceForTrade).toBe(1)
       expect(state.riskManagementEnabled).toBe(true)
     })
 
@@ -192,26 +192,26 @@ describe('settingsStore', () => {
       expect(useSettingsStore.getState().aggressiveMode).toBe(true)
     })
 
-    it('setAggressiveMode(true) sets aggressive parameters for $20', () => {
+    it('setAggressiveMode(true) sets aggressive parameters for $5', () => {
       useSettingsStore.getState().setAggressiveMode(true)
       const s = useSettingsStore.getState()
       expect(s.aggressiveMode).toBe(true)
       expect(s.pennyTraderMode).toBe(false)
-      expect(s.kellyFraction).toBe(0.15)
-      expect(s.dailyLossLimit).toBe(3)
-      expect(s.weeklyLossLimit).toBe(6)
-      expect(s.maxTradesPerHour).toBe(15)
+      expect(s.kellyFraction).toBe(0.10)
+      expect(s.dailyLossLimit).toBe(1.50)
+      expect(s.weeklyLossLimit).toBe(3)
+      expect(s.maxTradesPerHour).toBe(6)
       expect(s.consecutiveFailureLimit).toBe(3)
       expect(s.fwMinProfitBps).toBe(30)
-      // Maker strategies — only proven ones on $20
+      // Maker strategies — only proven ones on $5
       expect(s.gabagoolEnabled).toBe(true)
-      expect(s.gabagoolOrderSize).toBe(1.50)
-      expect(s.gabagoolMaxExposure).toBe(5)
+      expect(s.gabagoolOrderSize).toBe(1.00)
+      expect(s.gabagoolMaxExposure).toBe(2)
       expect(s.gabagoolCheapnessThreshold).toBe(0.46)
       expect(s.gabagoolMinProfitMargin).toBe(0.96)
       expect(s.dualSideEnabled).toBe(true)
-      expect(s.dualSideTradeSize).toBe(1.50)
-      expect(s.dualSideMaxCombinedAsk).toBe(0.990)
+      expect(s.dualSideTradeSize).toBe(1.00)
+      expect(s.dualSideMaxCombinedAsk).toBe(0.995)
       expect(s.impulseEnabled).toBe(false)   // OFF — taker fees on small bankroll
       expect(s.liqEnabled).toBe(false)        // OFF — preserve capital
       expect(s.btcEnableEth).toBe(false)
@@ -220,10 +220,10 @@ describe('settingsStore', () => {
       expect(s.btcEnable15m).toBe(false)      // OFF — 10% taker fee
       expect(s.btcEnableHourly).toBe(true)
       expect(s.btcEnable4h).toBe(true)
-      expect(s.btcTradeSize).toBe(1.50)
-      expect(s.btcMinConfidence).toBe(0.50)
-      expect(s.btcMaxEntryPrice).toBe(0.48)
-      expect(s.btcMinEdgeOverMarket).toBe(0.07)
+      expect(s.btcTradeSize).toBe(1.00)
+      expect(s.btcMinConfidence).toBe(0.55)
+      expect(s.btcMaxEntryPrice).toBe(0.45)
+      expect(s.btcMinEdgeOverMarket).toBe(0.10)
       expect(s.btcCrossExchangeEnabled).toBe(true)
       expect(s.btcUseLLMConfirmation).toBe(false)
       expect(s.btcMroEnabled).toBe(true)
@@ -265,6 +265,23 @@ describe('settingsStore', () => {
 
     it('btcEnableBtc defaults to true (primary strategy)', () => {
       expect(useSettingsStore.getState().btcEnableBtc).toBe(true)
+    })
+  })
+
+  describe('Coinbase credentials (v72)', () => {
+    const FAKE_PEM = ['-----BEGIN EC PRIVATE', ' KEY-----', 'KEY', '-----END EC PRIVATE', ' KEY-----'].join('\n')
+
+    it('defaults coinbase credentials to empty strings', () => {
+      const s = useSettingsStore.getState()
+      expect(s.coinbaseApiKeyName).toBe('')
+      expect(s.coinbaseApiPrivateKey).toBe('')
+    })
+
+    it('sets coinbase credentials via setters', () => {
+      useSettingsStore.getState().setCoinbaseApiKeyName('organizations/abc/apiKeys/xyz')
+      useSettingsStore.getState().setCoinbaseApiPrivateKey(FAKE_PEM)
+      expect(useSettingsStore.getState().coinbaseApiKeyName).toBe('organizations/abc/apiKeys/xyz')
+      expect(useSettingsStore.getState().coinbaseApiPrivateKey).toContain('EC PRIVATE')
     })
   })
 })
