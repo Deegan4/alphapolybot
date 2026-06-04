@@ -1,9 +1,8 @@
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
-import { MatrixCard, MatrixInput, MatrixButton, MatrixToggle, MatrixSelect, MatrixBadge, MatrixNumberInput, AnimatedCounter, MatrixSlider } from '@/components/ui'
+import { MatrixCard, MatrixInput, MatrixTextarea, MatrixButton, MatrixToggle, MatrixSelect, MatrixBadge, MatrixNumberInput, AnimatedCounter, MatrixSlider } from '@/components/ui'
 import { useWalletStore, useSettingsStore } from '@/stores'
 import { useBalanceHistoryStore } from '@/stores/balanceHistoryStore'
-import { strategyManager } from '@/services/strategies'
 import { llmPredictionStrategy } from '@/services/strategies/LLMPredictionStrategy'
 import { projectFWStrategy } from '@/services/strategies/ProjectFWStrategy'
 import { dipArbStrategy } from '@/services/strategies/DipArbStrategy'
@@ -1743,17 +1742,145 @@ const AlertSettings: React.FC = () => {
 }
 
 /**
+ * Score a reward market — higher = better edge for maker-only strategies.
+ *
+ * Inputs are loosely-typed because PREF's upstream schema isn't fully pinned.
+ * Defensive defaults: treat missing fields as zero / worst-case.
+ *
+ * TODO(user): Tune this for $5 bankroll, maker-only focus. Considerations:
+ *   - High reward_rate = more rebate $/day for makers
+ *   - Low spread = less giveaway when crossing OR when posting limit orders
+ *   - High liquidity = order fills faster, less rebate-chase risk
+ *   - Mid-priced markets (0.3–0.7) usually have better maker activity than tails
+ *   - Closer end_date = faster realization but less time to earn rebates
+ * One reasonable starting form:
+ *   reward_rate * sqrt(liquidity) / (spread + 0.001)
+ * (added the 0.001 floor so a quoted 0-spread market doesn't blow up.)
+ */
+function scoreRewardMarket(m: { reward_rate?: number; spread?: number; liquidity?: number; volume_24hr?: number }): number {
+  const reward = m.reward_rate ?? 0
+  const spread = m.spread ?? 1               // worst case: full-width spread
+  const liquidity = m.liquidity ?? 0
+  // TODO(user): replace this placeholder with your real ranking formula.
+  return reward * Math.sqrt(Math.max(liquidity, 0)) / (spread + 0.001)
+}
+
+/**
+ * Preference reward-markets scan panel — discovers Polymarket markets paying
+ * maker rebates so Gabagool / BTC Up/Down / Dual-Side can monitor the right
+ * markets. One-shot scan on demand to conserve the daily credit budget.
+ */
+const PrefRewardMarketsPanel: React.FC<{ configured: boolean }> = ({ configured }) => {
+  const [loading, setLoading] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const [markets, setMarkets] = useState<any[]>([])
+  const [minRewardRate, setMinRewardRate] = useState<number>(0)
+  const [maxSpread, setMaxSpread] = useState<number>(0.05)
+
+  const handleScan = async () => {
+    setLoading(true)
+    setError(null)
+    try {
+      const { prefClient } = await import('@/services/api/PrefClient')
+      const result = await prefClient.searchRewardMarkets({
+        minRewardRate: minRewardRate > 0 ? minRewardRate : undefined,
+        maxSpread: maxSpread > 0 ? maxSpread : undefined,
+        limit: 25,
+      })
+      const ranked = [...(result.markets || [])].sort((a, b) => scoreRewardMarket(b) - scoreRewardMarket(a))
+      setMarkets(ranked)
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  return (
+    <div className="bg-agent-bg/40 rounded-lg p-4 border border-agent-border/50">
+      <div className="flex items-center justify-between mb-3">
+        <h4 className="text-agent-green text-sm font-mono">Reward Markets Scan</h4>
+        <MatrixButton onClick={handleScan} disabled={!configured || loading} size="sm">
+          {loading ? 'Scanning…' : 'Scan'}
+        </MatrixButton>
+      </div>
+      {!configured && (
+        <p className="text-agent-text-muted text-xs font-sans mb-3">
+          Save a Preference API key above to enable scanning.
+        </p>
+      )}
+      <div className="grid grid-cols-2 gap-3 mb-3">
+        <MatrixNumberInput
+          label="Min reward rate"
+          value={minRewardRate}
+          onChange={setMinRewardRate}
+          min={0}
+          step={1}
+        />
+        <MatrixNumberInput
+          label="Max spread (0-1)"
+          value={maxSpread}
+          onChange={setMaxSpread}
+          min={0}
+          max={1}
+          step={0.005}
+        />
+      </div>
+      {error && (
+        <div className="text-agent-red text-xs font-mono mb-2">Error: {error}</div>
+      )}
+      {markets.length > 0 && (
+        <div className="overflow-x-auto">
+          <table className="w-full text-xs font-mono">
+            <thead className="text-agent-text-muted">
+              <tr>
+                <th className="text-left py-1 pr-3">Score</th>
+                <th className="text-left py-1 pr-3">Question</th>
+                <th className="text-right py-1 pr-3">Reward</th>
+                <th className="text-right py-1 pr-3">Spread</th>
+                <th className="text-right py-1">Liquidity</th>
+              </tr>
+            </thead>
+            <tbody className="text-agent-text">
+              {markets.slice(0, 15).map((m, i) => (
+                <tr key={m.condition_id || i} className="border-t border-agent-border/30">
+                  <td className="py-1 pr-3 text-agent-green">{scoreRewardMarket(m).toFixed(1)}</td>
+                  <td className="py-1 pr-3 truncate max-w-[280px]" title={m.question}>{m.question || '—'}</td>
+                  <td className="py-1 pr-3 text-right">{m.reward_rate?.toFixed?.(2) ?? '—'}</td>
+                  <td className="py-1 pr-3 text-right">{m.spread?.toFixed?.(4) ?? '—'}</td>
+                  <td className="py-1 text-right">${m.liquidity?.toFixed?.(0) ?? '—'}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {markets.length > 15 && (
+            <p className="text-agent-text-muted text-xs font-sans mt-2">Showing top 15 of {markets.length} markets.</p>
+          )}
+        </div>
+      )}
+    </div>
+  )
+}
+
+/**
  * API Settings
  */
 const APISettings: React.FC = () => {
   const {
     polyBacktestApiKey, setPolyBacktestApiKey,
     relayerApiKey, setRelayerApiKey,
+    prefApiKey, setPrefApiKey,
+    coinbaseApiKeyName, setCoinbaseApiKeyName,
+    coinbaseApiPrivateKey, setCoinbaseApiPrivateKey,
   } = useSettingsStore()
   const isWalletConnected = useWalletStore(s => s.isConnected)
   const [tavilyKey, setTavilyKey] = useState('')
   const [polyBacktestKey, setPolyBacktestKey] = useState(polyBacktestApiKey || '')
   const [relayerKey, setRelayerKey] = useState(relayerApiKey || '')
+  const [prefKey, setPrefKey] = useState(prefApiKey || '')
+  const [coinbaseKeyName, setCoinbaseKeyName] = useState(coinbaseApiKeyName || '')
+  const [coinbasePrivateKey, setCoinbasePrivateKey] = useState(coinbaseApiPrivateKey || '')
   const [saved, setSaved] = useState(false)
 
   // Hydrate Tavily key from secureStorage on mount
@@ -1767,6 +1894,9 @@ const APISettings: React.FC = () => {
     import('@/utils/secureStorage').then(m => m.secureStorage.set('tavily_api_key', tavilyKey, { encrypt: true })).catch(() => {})
     setPolyBacktestApiKey(polyBacktestKey.trim())
     setRelayerApiKey(relayerKey.trim())
+    setPrefApiKey(prefKey.trim())
+    setCoinbaseApiKeyName(coinbaseKeyName.trim())
+    setCoinbaseApiPrivateKey(coinbasePrivateKey.trim())
 
     setSaved(true)
     setTimeout(() => setSaved(false), 3000)
@@ -1775,6 +1905,8 @@ const APISettings: React.FC = () => {
   const isTavilyConfigured = !!(tavilyKey && tavilyKey.length > 5)
   const isPolyBacktestConfigured = !!(polyBacktestKey && polyBacktestKey.length > 5)
   const isRelayerConfigured = !!(relayerKey && relayerKey.length > 5)
+  const isPrefConfigured = !!(prefKey && prefKey.startsWith('pref_agent_'))
+  const isCoinbaseConfigured = !!(coinbaseKeyName.includes('apiKeys/') && coinbasePrivateKey.includes('PRIVATE KEY'))
   const isWalletConfigured = isWalletConnected
 
   return (
@@ -1806,6 +1938,18 @@ const APISettings: React.FC = () => {
               <span className="text-agent-text-muted text-sm font-sans">Relayer (Optional)</span>
               <MatrixBadge variant={isRelayerConfigured ? 'success' : 'default'} size="sm">
                 {isRelayerConfigured ? 'Configured' : 'Not Set'}
+              </MatrixBadge>
+            </div>
+            <div className="flex items-center justify-between">
+              <span className="text-agent-text-muted text-sm font-sans">Preference (Optional)</span>
+              <MatrixBadge variant={isPrefConfigured ? 'success' : 'default'} size="sm">
+                {isPrefConfigured ? 'Configured' : 'Not Set'}
+              </MatrixBadge>
+            </div>
+            <div className="flex items-center justify-between">
+              <span className="text-agent-text-muted text-sm font-sans">Coinbase (Optional)</span>
+              <MatrixBadge variant={isCoinbaseConfigured ? 'success' : 'default'} size="sm">
+                {isCoinbaseConfigured ? 'Configured' : 'Not Set'}
               </MatrixBadge>
             </div>
             <div className="flex items-center justify-between">
@@ -1851,6 +1995,44 @@ const APISettings: React.FC = () => {
           placeholder="Enter relayer API key..."
           hint="Enables gasless merges for Gabagool — no MATIC needed. Not persisted across reloads."
         />
+
+        <MatrixInput
+          label="Preference (pref.trade) API Key (Optional)"
+          type="password"
+          value={prefKey}
+          onChange={(e) => setPrefKey(e.target.value)}
+          placeholder="pref_agent_..."
+          hint="Quantitative research MCP. Free 50/day (250 after claiming agent). Powers reward-market discovery. Self-register at https://pref.trade/v1/agents/register. Not persisted across reloads."
+        />
+
+        <PrefRewardMarketsPanel configured={isPrefConfigured} />
+
+        <div className="bg-agent-bg/40 rounded-lg p-4 border border-agent-border/50 space-y-4">
+          <div>
+            <h4 className="text-agent-green text-sm font-mono mb-1">Coinbase Advanced Trade</h4>
+            <p className="text-agent-text-muted text-xs font-sans">
+              CDP API credentials for the Coinbase Advanced Trade client. Both fields are required.
+              Create a key at <strong>portal.cdp.coinbase.com</strong> (Trade permissions). Not persisted across reloads — re-enter each session.
+            </p>
+          </div>
+
+          <MatrixInput
+            label="Coinbase API Key Name (Optional)"
+            type="text"
+            value={coinbaseKeyName}
+            onChange={(e) => setCoinbaseKeyName(e.target.value)}
+            placeholder="organizations/.../apiKeys/..."
+            hint="The CDP key name (identifier), e.g. organizations/<org>/apiKeys/<id>"
+          />
+
+          <MatrixTextarea
+            label="Coinbase EC Private Key (Optional)"
+            value={coinbasePrivateKey}
+            onChange={(e) => setCoinbasePrivateKey(e.target.value)}
+            placeholder={'-----BEGIN EC PRIVATE KEY-----\n...\n-----END EC PRIVATE KEY-----'}
+            hint="The CDP EC private key (PEM). Secret — never leaves your browser except to api.coinbase.com. Not persisted."
+          />
+        </div>
 
         <div className="flex items-center gap-4">
           <MatrixButton onClick={handleSave}>
@@ -2598,6 +2780,9 @@ const DualSideSettings: React.FC = () => {
     dualSideMakerOnly, setDualSideMakerOnly,
     dualSideMaxCombinedAsk, setDualSideMaxCombinedAsk,
     dualSideRequireBothLegs, setDualSideRequireBothLegs,
+    dualSide5mArbEnabled, setDualSide5mArbEnabled,
+    dualSide5mMaxCombinedAsk, setDualSide5mMaxCombinedAsk,
+    dualSide5mFillTimeoutMs, setDualSide5mFillTimeoutMs,
   } = useSettingsStore()
 
   return (
@@ -2677,6 +2862,48 @@ const DualSideSettings: React.FC = () => {
               description="Only enter when both YES and NO orders can fill"
               enabled={dualSideRequireBothLegs}
               onChange={setDualSideRequireBothLegs}
+            />
+          </div>
+        </div>
+
+        {/* 5m Resolution Arb */}
+        <div className="border-t border-agent-green/20 pt-6">
+          <div className="bg-agent-green/10 border border-agent-green/30 rounded-lg p-4 mb-4">
+            <h4 className="text-agent-green text-sm font-bold mb-2 font-mono">5m Resolution Arb</h4>
+            <p className="text-agent-text-muted text-xs font-sans">
+              Scans BTC 5-minute markets every 5s. When both YES + NO ask prices sum below threshold,
+              buys both sides with maker orders (0% fees). One side resolves at $1.00 — guaranteed profit.
+              No directional signal needed. Capital locked for only ~5 minutes.
+            </p>
+          </div>
+
+          <div className="flex items-center justify-between p-4 bg-agent-bg-secondary/50 rounded-lg mb-4">
+            <div>
+              <h4 className="text-agent-green text-sm font-mono">Enable 5m Arb</h4>
+              <p className="text-agent-text-muted text-xs font-sans">Independent scanner for 5-min resolution arb</p>
+            </div>
+            <MatrixToggle enabled={dualSide5mArbEnabled} onChange={setDualSide5mArbEnabled} />
+          </div>
+
+          <div className="grid grid-cols-2 gap-4">
+            <div>
+              <MatrixSlider
+                label="Max Combined Ask (5m)"
+                value={dualSide5mMaxCombinedAsk}
+                onChange={setDualSide5mMaxCombinedAsk}
+                min={0.90}
+                max={1.00}
+                step={0.005}
+                valueFormat={(v: number) => `$${v.toFixed(3)}`}
+              />
+              <p className="text-[10px] text-agent-text-muted mt-1">Lower = safer arb, higher = more opportunities</p>
+            </div>
+            <MatrixNumberInput
+              label="Fill Timeout (sec)"
+              value={dualSide5mFillTimeoutMs / 1000}
+              onChange={(v: number) => setDualSide5mFillTimeoutMs(v * 1000)}
+              min={5} max={60} step={5}
+              hint="Cancel unfilled legs after"
             />
           </div>
         </div>
