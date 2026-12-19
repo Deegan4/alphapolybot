@@ -1361,6 +1361,7 @@ export class BtcUpDownStrategy extends BaseStrategy {
         const tokenId = this.marketOutcomeTokenIds.get(market.id)?.[targetIndex]
         const pd = tokenId ? this.realtimeServiceRef?.getPrice(tokenId) : null
         const bestBid = pd && pd.bid > 0 ? pd.bid : 0
+        const isFifteenMin = durationKey === '15m'
         const makerOffset = isFifteenMin ? 0.01 : 0.03
         // Use best bid if available (guaranteed below ask); fall back to mid - offset
         makerLimitPrice = bestBid > 0

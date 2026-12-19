@@ -12,7 +12,7 @@ Browser-based TypeScript/React Polymarket trading bot. Vite 7, React 18, Zustand
 npm run dev          # Vite dev server on :4000 (auto-opens browser)
 npm run dev:strict-csp # Dev server with strict CSP headers
 npm run build        # Production build (uses vite build, NOT tsc)
-npm test             # Vitest single run (1159 tests)
+npm test             # Vitest single run (1197 tests)
 npm run test:watch   # Vitest watch mode
 npm run lint         # ESLint (.eslintrc.cjs, --max-warnings 0)
 npm run preview      # Preview production build
@@ -28,24 +28,25 @@ npx vitest run -t "should enforce daily loss limit"
 
 - **Singleton services** exported from modules: `export const tradingService = new TradingService()`
 - **Event-driven strategies**: BaseStrategy has `.on()` / `.emit()` pattern
-- **Zustand stores** with `persist` middleware (settingsStore v67, walletStore). notificationStore and backtestStore have no persist.
+- **Zustand stores** with `persist` middleware (settingsStore v70, walletStore). notificationStore and backtestStore have no persist.
 - **Barrel exports** via `index.ts` in each service directory
 - **ActivityLogger** is the central audit trail — services subscribe to it
 - **Path alias**: `@/` maps to `src/`
 
-### Eight Trading Strategies
+### Ten Trading Strategies
 1. **LLM Prediction** — AI-powered via local Ollama, analyzes markets with LLMs. GTD-first order mode (maker 0% fees)
 2. **Dip Arbitrage** — Mechanical, buys price dips on binary markets
 3. **ProjectFW Arb** — Frank-Wolfe optimized spread arbitrage with Bregman projection
 4. **BTC Up/Down** — Resolution-hold on cheap outcomes. 8-factor vol-normalized signal with regime detection, RSI filter, MRO oscillator, CVD divergence. Primary focus on 1hr + 4hr windows (15m opt-in). BinanceWS high-freq buffer. HLP sentiment contrarian gate.
-5. **Dual-Side Hedge** — Maker-only YES+NO orders with 70/30 bias, event-driven via signalComputed, DynamicFeeService viability gate
+5. **Dual-Side Hedge** — Maker-only YES+NO orders with 70/30 bias, event-driven via signalComputed, DynamicFeeService viability gate. **5m Resolution Arb mode**: independent scanner discovers BTC 5m markets, buys both sides when combined ask < threshold (default 0.98), waits for resolution — guaranteed profit, no merge needed. 15s fill timeout, 5s scan cycle.
 6. **Gabagool Accumulator** — Direction-agnostic merge arbitrage on BTC 15m markets. Accumulates cheap YES+NO shares via maker-only GTC orders until pair cost < $1.00, then merges for guaranteed profit. Gasless merges via Polymarket Relayer (if API key set).
 7. **Impulse Sniper** — Latency arb exploiting BinanceWS crypto price moves vs. Polymarket repricing lag. Multi-asset (BTC/ETH/SOL/XRP), vol-aware dynamic thresholds via AvellanedaStoikovPricer, VPIN toxicity filter, EdgeTracker circuit breaker. 1h markets preferred (15m = 10% taker fee kills edge).
 8. **Liquidation Momentum** — Monitors Hyperliquid BTC liquidation cascades via WebSocket. Long liqs → buy DOWN, short liqs → buy UP on 5m Polymarket binaries. Configurable $25K–$100K threshold range, 60s rolling window. GTD maker-only orders (0% fees). Moon Dev multi-exchange confirmation boost + position proximity asymmetry boost. Hedge leg on Hyperliquid planned for v2.
-
 9. **Copy Trading** — Mirrors trades from followed whale wallets. Polls Gamma API for target wallet activity, copies BUYs with GTD maker orders (0% fees). Configurable SL/TP, max concurrent, buys-only mode.
+10. **Fade Impulse** — Polyrec-style contrarian on 5m/15m BTC markets. Detects impulses via 3 triggers: ask price delta, lat_dir (Binance-leads-Chainlink oracle), volume spike. Buys both sides — favorite aggressively at ask, underdog with limit offset — then holds to resolution. Maker-only GTC+postOnly (0% fees). Ported from [txbabaxyz/polyrec](https://github.com/txbabaxyz/polyrec). Default OFF until validated.
 
 ### Supporting Services
+- **OrderBookAnalyticsService** (`src/services/trading/OrderBookAnalyticsService.ts`) — Polyrec-style analytics from existing real-time streams. Computes: lat_dir (Binance-leads-Chainlink), microprice (volume-weighted mid), eat-flow (depth consumption rate), OB slope (liquidity concentration), volume spike (1s vs 30s MA). Used by FadeImpulseStrategy.
 - **HyperliquidHedgeService** (`src/services/trading/HyperliquidHedgeService.ts`) — Delta hedging for unpaired Polymarket exposure. Opens opposite positions on Hyperliquid to neutralize directional risk while waiting for paired fills. Used by Gabagool/DualSide for unpaired exposure problem.
 - **WeatherMarketAdapter** (`src/services/strategies/WeatherMarketAdapter.ts`) — Scanner for Polymarket weather/temperature markets. NOT a strategy — it's a market discovery adapter that feeds weather markets to existing strategies. Fetches NWS forecasts (free, no API key) to estimate fair probabilities. Weather markets have lower fees (~100 bps max) than crypto (~156 bps).
 
@@ -54,6 +55,9 @@ npx vitest run -t "should enforce daily loss limit"
 **Tier 1 — Structural edge (recommended enabled):**
 - **Gabagool Accumulator** — Only strategy with guaranteed profit (YES+NO pair < $1.00 → merge for $1.00). Maker-only (0% fees). Catches are: opportunities rare on liquid markets, capital sits idle waiting for cheap fills.
 - **Impulse Sniper** — Real latency arb with vol-aware thresholds + circuit breakers. 1h markets only (15m = 10% taker fee kills edge).
+
+**Tier 1.5 — Novel signal, maker-only, unvalidated locally (enable with monitoring):**
+- **Fade Impulse** — Polyrec-ported contrarian. Both-sides + resolution hold = no directional risk. lat_dir signal is novel (Binance-oracle lag). Default OFF — needs live validation before trusting.
 
 **Tier 2 — Positive EV, fee-aware (enable with monitoring):**
 - **Dual-Side Hedge** — Maker-only = 0% fees + rebates. DynamicFeeService viability gate prevents bad trades.
@@ -94,8 +98,9 @@ src/
 │   │                  # Impulse, LLM, ProjectFW)
 │   ├── storage/       # IndexedDBService (v6, 7 object stores), SupabaseService
 │   ├── strategies/    # BaseStrategy, LLMPrediction, DipArb, ProjectFW, BtcUpDown,
-│   │                  # DualSideHedge, GabagoolStrategy, ImpulseSniper, LiquidationMomentum, DipDetector
-│   │   ├── __tests__/ # DipArb, FW Optimizer, FW Strategy, BtcUpDown, DualSideHedge, Gabagool, ImpulseSniper, LiquidationMomentum tests
+│   │                  # DualSideHedge, GabagoolStrategy, ImpulseSniper, LiquidationMomentum,
+│   │                  # FadeImpulseStrategy, DipDetector
+│   │   ├── __tests__/ # DipArb, FW Optimizer, FW Strategy, BtcUpDown, DualSideHedge, Gabagool, ImpulseSniper, LiquidationMomentum, FadeImpulse tests
 │   │   ├── btcupdown/ # signalEngine (8-factor: momentum, velocity, timeDecay, valueBet,
 │   │   │              # orderFlow, crossAsset, MRO, CVD), BacktestRunner, HistoricalEnrichment
 │   │   └── projectfw/ # FrankWolfeOptimizer, ArbitrageScanner, crossmarket/
@@ -105,13 +110,14 @@ src/
 │   │   │              # MarketScanner, DynamicFeeService, MergeService,
 │   │   │              # AvellanedaStoikovPricer, BtcCalibrationService, VPINService,
 │   │   │              # LiquidationHeatmapService, MoonDevLiquidationService,
-│   │   │              # MoonDevPositionProximityService, MoonDevSentimentService
+│   │   │              # MoonDevPositionProximityService, MoonDevSentimentService,
+│   │   │              # OrderBookAnalyticsService
 │   │   ├── oms/       # OrderStateMachine (77-state FSM), OrderRegistry (lifecycle tracking)
 │   │   └── __tests__/ # RiskManager, PLM, KellySizer, EdgeTracker, DynamicFeeService,
 │   │                  # AvellanedaStoikov, KellyMonteCarlo, MergeService, VPINService,
-│   │                  # LiquidationHeatmapService, MoonDevServices tests
+│   │                  # LiquidationHeatmapService, MoonDevServices, OrderBookAnalytics tests
 │   └── wallet/        # WalletService (Ethers.js wrapper)
-├── stores/            # settingsStore (v62), walletStore, notificationStore, balanceHistoryStore, backtestStore
+├── stores/            # settingsStore (v70), walletStore, notificationStore, balanceHistoryStore, backtestStore
 ├── types/             # api.ts, wallet.ts, index.ts
 ├── utils/             # secureStorage, cn (tailwind-merge)
 └── views/             # TradingTerminal, DashboardView, PortfolioView, ActivityView, SettingsView, NotFoundView
@@ -144,9 +150,7 @@ scripts/               # generate-training-data.ts, finetune.sh, prepare-trainin
 - **`MergeResult.via`**: `'relayer'` or `'direct'` — logged by GabagoolStrategy for audit trail.
 
 ### WebSocket Protocol
-- **Market channel** (`wss://…/ws/market`): Two-phase subscription — initial `{assets_ids, type:'market'}`, dynamic `{assets_ids, operation:'subscribe'}`. Messages use `event_type` field (not `type`). `price_change` wraps data in `price_changes` array with string `best_bid`/`best_ask`. **30s ping**.
-- **User channel** (`wss://…/ws/user`): Auth via `{type:'user', auth:{apiKey,secret,passphrase}}`. Push-based trade/order events. **30s ping**.
-- **RTDS** (`wss://ws-live-data.polymarket.com`): Public crypto price feed, no auth. **5s ping** (different from CLOB 30s — will disconnect if wrong).
+See header comments in `RealtimeService.ts` (market), `UserChannelService.ts` (user), `RTDSService.ts` (crypto prices) for protocol details. Key gotcha: RTDS uses **5s ping** vs CLOB's **30s ping** — wrong interval = disconnect.
 
 ### Market Data
 - **Gamma mid-prices always sum to exactly 1.00**: Display prices, NOT tradeable. Coherence filtering on Gamma prices is useless.
@@ -168,11 +172,10 @@ scripts/               # generate-training-data.ts, finetune.sh, prepare-trainin
 - **Coherence filter direction**: `Math.abs(sum - 1.0) < X` is a "reject-if-within" filter. Larger X rejects MORE markets (bigger exclusion zone). Smaller X rejects FEWER. Current: 0.001 (0.1%).
 
 ### Order Signing (CLOBClient)
-- **`signatureType`**: On-chain `Signatures.sol` dispatches to 3 different verification functions: `verifyEOASignature()` (type 0), `verifyPolyProxySignature()` (type 1), `verifyPolySafeSignature()` (type 2). Wrong type = instant "invalid signature". Standard Polymarket proxy = type 1. Type 2 is only for actual Gnosis Safe wallets.
-- **`side` field has TWO formats**: EIP-712 signed data uses uint8 `0`/`1`. The API request body uses `"BUY"`/`"SELL"` strings. Server maps them back internally. Sending `"0"`/`"1"` in the body causes "invalid signature".
-- **Tick size is per-token**: Markets have tick sizes of 0.1, 0.01, 0.001, or 0.0001. Must query `/tick-size?token_id=X`. `ROUNDING_CONFIG` maps tick to decimal places. "invalid signature" can also mean tick-size precision violation.
-- **`feeRateBps` is per-token**: Must query `/fee-rate?token_id=X`. 15-min crypto markets = 1000 bps (10%), standard markets = 0-100 bps. Wrong fee = "invalid fee rate" 400 error.
-- **`negRisk` is per-token**: Must query `/neg-risk?token_id=X`. Wrong value = wrong EIP-712 domain = "invalid signature".
+See inline docs in `CLOBClient.ts` for signatureType (0/1/2), tick size, negRisk, feeRateBps caching. Key gotchas:
+- **"invalid signature"** can mean: wrong signatureType, tick-size precision violation, or wrong negRisk domain. Check all three.
+- **`side` has TWO formats**: EIP-712 uses uint8 `0`/`1`, API body uses `"BUY"`/`"SELL"` strings. Don't mix them.
+- **All per-token**: tick size, feeRateBps, negRisk — must query per token, not per market.
 - **`VITE_SIGNATURE_TYPE` env var**: Override auto-detection with explicit 0/1/2.
 
 
@@ -182,20 +185,16 @@ scripts/               # generate-training-data.ts, finetune.sh, prepare-trainin
 - **Vite dev proxies** (in `vite.config.ts`): `/api/pm-us` → `api.polymarket.us`, `/api/pm-gateway` → `gateway.polymarket.us`, `/api/gamma` → Gamma API, `/api/polybacktest` → PolyBacktest API, `/api/moondev` → `api.moondev.com`, `/v1/` → `api.polymarket.us` (direct, for SDK URL construction). API calls use these proxy paths in dev to avoid CORS.
 
 ### Moon Dev Data Layer (api.moondev.com)
-- **MoonDevClient** (`src/services/api/MoonDevClient.ts`): API client for Moon Dev's Hyperliquid Data Layer. Auth via `X-API-Key` header. Rate limit 3600 req/min. Key set at runtime via `moondevApiKey` in settingsStore (not persisted — secrets must not persist in plain-text localStorage).
-- **Endpoints**: `getPositions()`, `getPositionSnapshots(symbol)`, `getHLPSentiment()`, `getAllLiquidations(timeframe)`, `getOrderFlow()`, `getImbalance(timeframe)`, `health()`
-- **3 Polling Services** (all follow LiquidationHeatmapService singleton pattern, all require API key):
-  1. **MoonDevLiquidationService** (30s poll) — Multi-exchange BTC liquidation aggregation (Hyperliquid+Binance+Bybit+OKX). Rolling 1m/5m/10m/15m windows. `getLiquidationSummary()` returns dominant side + cascade momentum. Used by LiquidationMomentumStrategy as 15% confidence boost when cross-exchange data confirms direction.
-  2. **MoonDevPositionProximityService** (60s poll) — Tracks whale positions within 2% of liquidation. `getNearLiquidationFuel(side)` returns count/totalValue/within1Pct/within2Pct. `getProximitySignal()` returns fuel asymmetry. Used by LiquidationMomentumStrategy as 10% confidence boost when fuel is heavily asymmetric (>2x).
-  3. **MoonDevSentimentService** (5min poll) — HLP z-score contrarian filter. `getSentimentSignal(coin)` returns zScore/direction/isExtreme. `shouldFilterTrade(coin, direction)` gates trades when extreme z-score opposes signal. Used by BtcUpDownStrategy as viability gate (skips trade when retail is crowded on our side).
-- **CVD Signal Factor** (`signalEngine.ts`): `computeCVD()` computes tick-level Cumulative Volume Delta from BinanceWS price buffer. `detectCVDDivergence()` identifies price/CVD disagreement (accumulation/distribution). 8% weight in signal composite when `btcCvdEnabled=true`. No Moon Dev API needed — computed from existing tick data.
-- **Settings** (settingsStore v66): `btcCvdEnabled`, `btcCrossExchangeEnabled`, `btcCrossExchangeMaxDivergencePct` (default 0.15%), `moondevMultiExchangeLiqEnabled`, `moondevProximityEnabled`, `moondevSentimentEnabled`, `moondevSentimentMinZScore` (default 2.0), `moondevProximityMaxDistancePct` (default 2.0). All Moon Dev services default to off.
+- **MoonDevClient** (`src/services/api/MoonDevClient.ts`): Auth via `X-API-Key` header, 3600 req/min. Key set at runtime via `moondevApiKey` in settingsStore (not persisted — secrets must not persist in plain-text localStorage).
+- **3 Polling Services**: MoonDevLiquidationService (30s), MoonDevPositionProximityService (60s), MoonDevSentimentService (5min). All singleton pattern, all require API key. See header comments in each file for API details.
+- **CVD Signal Factor** (`signalEngine.ts`): Computed from BinanceWS tick data, no Moon Dev API needed. 8% weight when `btcCvdEnabled=true`.
+- All Moon Dev services default to **off** in settingsStore.
 
 ## Testing
 
 - **Framework**: Vitest + jsdom + @testing-library/react
 - **Config**: `vitest.config.ts` (globals enabled, jsdom environment)
-- **1169 tests** across 44 files (run `npm test` to verify)
+- **1197 tests** across 46 files (run `npm test` to verify)
 - Test files live in `__tests__/` directories next to the code they test
 
 ## Environment Setup
@@ -216,15 +215,10 @@ scripts/               # generate-training-data.ts, finetune.sh, prepare-trainin
 
 ## Risk Management
 
-RiskManager is a circuit breaker with:
-- Daily loss limit: $3 (v66, tuned for $20 bankroll)
-- Weekly loss limit: $6
-- Hourly trade limit: 15
-- Consecutive failure limit: 3
-- Min balance floor: $3
-- Max drawdown: 25% from peak ($5 emergency stop)
+RiskManager is a circuit breaker — code defaults are in `DEFAULT_CONFIG` (tuned for $20 bankroll), but settingsStore v70 overrides most values for the current $5 bankroll (see Bankroll Configuration below). Key behaviors:
 - Balance check before every trade
-- Emergency stop (halts all strategies)
+- Emergency stop (halts all strategies via dynamic `import()` to StrategyManager)
+- Pre-flight failures (structural, e.g. missing USDC.e) don't count toward consecutive failure circuit breaker
 
 PositionLifecycleManager enforces SL/TP via real-time WebSocket price monitoring with 3-retry sell, double-sell prevention, IndexedDB persistence, and crash recovery.
 
@@ -247,8 +241,8 @@ Storage failures are non-critical and never block bot execution.
 
 ## Claude Code Automations
 
-- **Agents** (5): trading-bot-architect, trade-flow-reviewer, security-reviewer, market-researcher, fee-impact-reviewer
-- **Skills** (9): ci, deploy, run-checks, new-strategy, polymarket-api, trade-safety, scan-status, fee-calculator, strategy-health
+- **Agents** (10): trading-bot-architect, trade-flow-reviewer, security-reviewer, market-researcher, fee-impact-reviewer, backtest-reviewer, strategy-debugger, settings-auditor, deployment-checker, performance-profiler
+- **Skills** (10): ci, deploy, run-checks, new-strategy, polymarket-api, trade-safety, scan-status, fee-calculator, strategy-health, session-sync
 - **Commands** (6): trade, strategy, risk, portfolio, scan, analyze
 - **Hooks**: .env/lockfile block, ESLint-on-edit, smart test matching (source→`__tests__/`), build-on-type-change, settingsStore version guard, circular dep prevention, strategy edit fee reminder
 - **MCP Server**: Custom Polymarket server (`mcp-server/`, 54 tests)
@@ -262,16 +256,21 @@ Storage failures are non-critical and never block bot execution.
 - **TrainingDataExporter**: Exports ChatML JSONL from IndexedDB interactions or trade records. Supports Supabase backend for cross-device export.
 - **Fine-tuning path**: MLX QLoRA (native Apple Silicon) → fuse → GGUF → `ollama create polytrader-v2`. Single command: `bash scripts/finetune.sh`. Uses `mlx-community/Meta-Llama-3.1-8B-Instruct-4bit` as base (~6-8GB peak RAM on 16GB Mac). Needs ~200+ resolved interactions for meaningful improvement.
 
-## Bankroll Configuration ($20)
+## Bankroll Configuration ($5)
 
-settingsStore v67 is tuned for a $20 bankroll with aggressive mode ON:
-- **Trade sizes**: BTC $1.50, DualSide $1.50/leg, Gabagool $1.50 (~7.5% per trade)
-- **Kelly fraction**: 0.15 (conservative quarter Kelly)
-- **Risk limits**: $3/day loss, $6/week, $3 min balance floor, 15 trades/hr, 25% max drawdown
+RiskManager code defaults (for reference): $3/day, $6/week, 15 trades/hr, $1 min balance, 25% max drawdown. settingsStore v70 overrides these for $5 bankroll with aggressive mode ON:
+- **Trade sizes**: BTC $1.00, DualSide $1.00/leg, Gabagool $1.00 (all CLOB minimum, 20% per trade)
+- **Kelly fraction**: 0.10 (ultra-conservative)
+- **Risk limits**: $1.50/day loss, $3/week, $1 min balance floor, 6 trades/hr, 3 consecutive failures, 25% max drawdown
+- **Ultra-selective entries**: minConfidence 0.55, maxEntry 0.45, 10% min edge over market
 - **BTC-only focus**: ETH/SOL/XRP disabled, 1h + 4h windows only (5m/15m OFF)
 - **Maker strategies only**: Gabagool, BTC Up/Down, DualSide (0% fees). Impulse + Liq Momentum OFF.
+- **Gabagool exposure**: $2 max per window, profit margin 0.96
+- **DualSide gate**: maxCombinedAsk 0.995 (relaxed — maker 0% fees makes thin margins viable)
+- **DualSide 5m arb**: ON, maxCombinedAsk 0.98, 5s scan, 15s fill timeout
 - **Cross-exchange confirmation**: Crypto.com price vs Binance, >0.15% divergence skips trade
 - **LLM confirmation**: OFF by default (pure mechanical speed)
+- **Fade Impulse**: OFF by default (needs live validation). $1/side, $2 max/window, $1 SL. lat_dir thresh 40, vol spike 2.5x, price thresh 0.04, spread gate 1.015, 5m+15m
 
 ## Deployment
 

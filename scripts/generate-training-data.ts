@@ -14,8 +14,6 @@
  *   npx tsx scripts/generate-training-data.ts --output training-v2.jsonl
  */
 
-/* eslint-disable no-console */
-
 import { writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 

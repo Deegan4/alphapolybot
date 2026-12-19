@@ -116,8 +116,12 @@ export function computeMRO(
     ? ((currentVolume - pastVolume) / pastVolume) * 100
     : 0
 
-  const raw = priceChangePct * 100 + volumeChangePct / 2
-  const normalized = Math.tanh(raw / 100)
+  // Combine price displacement with volume confirmation.
+  // Both values are already in percent (e.g. 0.5 = 0.5% move).
+  // Weight price 1× and volume 0.5× — volume confirms but doesn't dominate.
+  const raw = priceChangePct + volumeChangePct * 0.5
+  // tanh compresses to [-1, 1] — divide by 5 so a 5% combined move saturates
+  const normalized = Math.tanh(raw / 5)
 
   return { raw, normalized }
 }
@@ -138,12 +142,13 @@ export function mroLogisticProbability(
   marketOdds: number,
   minEdge = 0.06,
 ): { probability: number; edge: number } | null {
-  // Δodds: how far market odds deviate from 50% in our direction
-  // Negative MRO (oversold) with low Up odds = opportunity
-  const oddsDelta = 0.50 - marketOdds // positive when odds are cheap (below 50%)
-  const logitInput = rawMRO / 100 + 0.5 * oddsDelta
-  // For Up signals, MRO is negative (oversold), so flip sign for logistic
-  const probability = 1 / (1 + Math.exp(-Math.abs(logitInput)))
+  // Δodds: how far market odds deviate from 50% — positive when cheap (below 50%)
+  const oddsDelta = 0.50 - marketOdds
+  // Combine MRO momentum with odds discount. Positive = bullish signal.
+  // rawMRO is now in natural % (e.g. +2 = 2% price displacement), scale to [0,1] range.
+  const logitInput = rawMRO / 5 + 0.5 * oddsDelta
+  // Standard logistic — preserves direction (positive logit → P > 0.5, negative → P < 0.5)
+  const probability = 1 / (1 + Math.exp(-logitInput))
   const edge = probability - marketOdds
 
   if (edge < minEdge) return null

@@ -23,6 +23,7 @@ import { freeDataAdapter } from './FreeDataAdapter'
 import { dualSideBacktestRunner } from './DualSideBacktestRunner'
 import { gabagoolBacktestRunner } from './GabagoolBacktestRunner'
 import { impulseBacktestRunner } from './ImpulseBacktestRunner'
+import { fadeImpulseBacktestRunner } from './FadeImpulseBacktestRunner'
 import { dipArbBacktestRunner } from './DipArbBacktestRunner'
 import { projectFWBacktestRunner } from './ProjectFWBacktestRunner'
 import { llmBacktestRunner } from './LLMBacktestRunner'
@@ -43,12 +44,13 @@ export interface OrchestratorConfig {
   dualSideConfig?: Record<string, unknown>
   gabagoolConfig?: Record<string, unknown>
   impulseConfig?: Record<string, unknown>
+  fadeImpulseConfig?: Record<string, unknown>
   llmConfig?: Record<string, unknown>
 }
 
 const ALL_STRATEGIES: BacktestStrategyType[] = [
   'btc-updown', 'dip-arb', 'project-fw', 'dual-side',
-  'gabagool', 'impulse-sniper', 'llm-prediction',
+  'gabagool', 'impulse-sniper', 'fade-impulse', 'llm-prediction',
 ]
 
 export class BacktestOrchestrator {
@@ -62,7 +64,7 @@ export class BacktestOrchestrator {
 
     // BTC-related strategies share the same market data
     const btcStrategies = strategies.filter(s =>
-      ['btc-updown', 'dual-side', 'gabagool', 'impulse-sniper'].includes(s)
+      ['btc-updown', 'dual-side', 'gabagool', 'impulse-sniper', 'fade-impulse'].includes(s)
     )
 
     if (btcStrategies.length > 0) {
@@ -295,10 +297,17 @@ export class BacktestOrchestrator {
           () => impulseBacktestRunner.run(market, snapshots, config.impulseConfig),
           results)
       }
+
+      // Fade Impulse (5m/15m only — runner self-filters by market_type)
+      if (strategies.includes('fade-impulse')) {
+        this.runStrategyOnMarket('fade-impulse', 'Fade Impulse', dataSource,
+          () => fadeImpulseBacktestRunner.run(market, snapshots, config.fadeImpulseConfig),
+          results)
+      }
     }
 
     // Recompute summaries for accumulated multi-market results
-    const sharedStrategies = ['dual-side', 'gabagool', 'impulse-sniper']
+    const sharedStrategies = ['dual-side', 'gabagool', 'impulse-sniper', 'fade-impulse']
     if (dataSource === 'synthetic') sharedStrategies.push('btc-updown')
     for (const r of results) {
       if (sharedStrategies.includes(r.strategy)) {

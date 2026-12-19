@@ -43,3 +43,11 @@ https:/
 training/
 *.gguf
 llama.cpp/
+
+# Phone bridge pairing token
+.bridge-token
+.bridge-tls/
+
+# Generated data / backtest outputs
+polytrader-training-*.jsonl
+backtest-*.json

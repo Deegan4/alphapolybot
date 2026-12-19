@@ -720,8 +720,9 @@ describe('computeMRO', () => {
     expect(result.normalized).toBeLessThanOrEqual(1)
   })
 
-  it('computes negative MRO for price drop with moderate volume (oversold)', () => {
-    // Price drops 2%, volume rises modestly (+20%) — price dominates
+  it('computes MRO for price drop with moderate volume — volume confirmation weakens negative', () => {
+    // Price drops 2%, volume rises modestly (+20%) — with 0.5× volume weight,
+    // raw = -2 + 20 * 0.5 = 8 (positive: volume surge outweighs small price drop)
     const prices = [
       { price: 69000, timestamp: 0 },
       { price: 68700, timestamp: 1000 },
@@ -739,10 +740,10 @@ describe('computeMRO', () => {
       { volume: 1_200_000, timestamp: 5000 }, // +20% volume
     ]
     const result = computeMRO(prices, volumes, 5)
-    // raw = (-2 * 100) + (20/2) = -200 + 10 = -190
-    expect(result.raw).toBeLessThan(0)
-    expect(result.normalized).toBeLessThan(0)
-    expect(result.normalized).toBeGreaterThanOrEqual(-1)
+    // raw = -2 + 20 * 0.5 = 8
+    expect(result.raw).toBeCloseTo(8, 0)
+    expect(result.normalized).toBeGreaterThan(0) // volume surge dominates small drop
+    expect(result.normalized).toBeLessThanOrEqual(1)
   })
 
   it('normalized value is bounded in [-1, 1] via tanh', () => {
@@ -789,8 +790,12 @@ describe('mroLogisticProbability', () => {
   })
 
   it('returns probability and edge for strong oversold signal', () => {
-    // MRO -85, market odds 51% Up — strong opportunity
-    const result = mroLogisticProbability(-85, 0.51, 0.06)
+    // Raw MRO -5 (5% price drop), market odds 40% Up — strong opportunity
+    // logitInput = -5/5 + 0.5*(0.50-0.40) = -1 + 0.05 = -0.95
+    // P = 1/(1+exp(0.95)) ≈ 0.28 — for UP direction, use negative MRO with low odds
+    // Actually for an UP signal we need positive logit. Use MRO +5, odds 40%:
+    // logitInput = 5/5 + 0.5*(0.50-0.40) = 1 + 0.05 = 1.05 → P ≈ 0.74
+    const result = mroLogisticProbability(5, 0.40, 0.06)
     expect(result).not.toBeNull()
     expect(result!.probability).toBeGreaterThan(0.55)
     expect(result!.probability).toBeLessThanOrEqual(1)
@@ -798,27 +803,28 @@ describe('mroLogisticProbability', () => {
   })
 
   it('returns probability and edge for strong overbought signal', () => {
-    // MRO +80, market odds 48% Down
-    const result = mroLogisticProbability(80, 0.48, 0.06)
+    // Raw MRO +8 (strong bullish momentum), market odds 45%
+    // logitInput = 8/5 + 0.5*(0.50-0.45) = 1.6 + 0.025 = 1.625 → P ≈ 0.84
+    const result = mroLogisticProbability(8, 0.45, 0.06)
     expect(result).not.toBeNull()
     expect(result!.probability).toBeGreaterThan(0.54)
     expect(result!.edge).toBeGreaterThan(0.06)
   })
 
   it('probability is always between 0 and 1', () => {
-    // Extreme MRO
-    const extreme = mroLogisticProbability(-200, 0.30, 0.0)
+    // Extreme MRO — raw value of 20 (very strong)
+    const extreme = mroLogisticProbability(20, 0.30, 0.0)
     expect(extreme).not.toBeNull()
     expect(extreme!.probability).toBeGreaterThan(0)
     expect(extreme!.probability).toBeLessThanOrEqual(1)
   })
 
   it('respects custom minEdge threshold', () => {
-    // With default 6% threshold this would pass, with 15% it should fail
-    const result6 = mroLogisticProbability(-85, 0.51, 0.06)
-    const result15 = mroLogisticProbability(-85, 0.51, 0.15)
+    // MRO +5, odds 40% → P ≈ 0.74, edge ≈ 0.34. Passes 6% and 15%.
+    const result6 = mroLogisticProbability(5, 0.40, 0.06)
+    const result15 = mroLogisticProbability(5, 0.40, 0.15)
     expect(result6).not.toBeNull()
-    // result15 may or may not be null depending on exact probability
+    // With strong signal, both thresholds should pass
     if (result15 !== null) {
       expect(result15.edge).toBeGreaterThanOrEqual(0.15)
     }

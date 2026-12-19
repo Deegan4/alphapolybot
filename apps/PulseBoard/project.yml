@@ -1,0 +1,53 @@
+name: PulseBoard
+options:
+  bundleIdPrefix: com.alphapolybot
+  deploymentTarget:
+    macOS: "14.0"
+    iOS: "17.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    GENERATE_INFOPLIST_FILE: YES
+    INFOPLIST_KEY_CFBundleDisplayName: PulseBoard
+    INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.finance
+targets:
+  PulseBoard:
+    type: application
+    platform: macOS
+    sources: [Sources/Shared, Sources/macOS]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.alphapolybot.pulseboard
+        CODE_SIGN_IDENTITY: "-"
+        CODE_SIGN_STYLE: Manual
+        ENABLE_HARDENED_RUNTIME: NO
+        ENABLE_APP_SANDBOX: NO
+  PulseBoardiOS:
+    type: application
+    platform: iOS
+    sources: [Sources/Shared, Sources/iOS]
+    info:
+      path: Sources/iOS/Info.plist
+      properties:
+        CFBundleDisplayName: PulseBoard
+        UILaunchScreen:
+          UIColorName: ""
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        UIUserInterfaceStyle: Dark
+        NSLocalNetworkUsageDescription: PulseBoard connects to your AlphaPolyBot relay on your Mac.
+        # Phones use wss:// with a Tailscale-issued cert; plain ws:// is only for a local simulator relay.
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        CFBundleURLTypes:
+          - CFBundleURLName: com.alphapolybot.pulseboard.pair
+            CFBundleURLSchemes: [pulseboard]
+    settings:
+      base:
+        PRODUCT_NAME: PulseBoard
+        PRODUCT_BUNDLE_IDENTIFIER: com.alphapolybot.pulseboard.ios
+        TARGETED_DEVICE_FAMILY: "1"
+        DEVELOPMENT_TEAM: A6H72TGWNL
+        CODE_SIGN_STYLE: Automatic
+        GENERATE_INFOPLIST_FILE: NO

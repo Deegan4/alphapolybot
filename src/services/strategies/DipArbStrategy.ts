@@ -63,9 +63,17 @@ export class DipArbStrategy extends BaseStrategy {
   private spreadScanInterval: number | null = null
   private unsubscribeDips: (() => void) | null = null
   private unsubscribePrices: (() => void) | null = null
+  private static readonly MAX_ARB_ROUNDS = 500
   private activeTrades = 0
   private arbRounds: ArbRound[] = []
   private lastTradeTimes: Map<string, number> = new Map() // marketId → timestamp
+
+  private pushArbRound(round: ArbRound): void {
+    this.arbRounds.push(round)
+    if (this.arbRounds.length > DipArbStrategy.MAX_ARB_ROUNDS) {
+      this.arbRounds = this.arbRounds.slice(-DipArbStrategy.MAX_ARB_ROUNDS)
+    }
+  }
 
   constructor(config?: Partial<DipArbConfig>) {
     super()
@@ -539,7 +547,7 @@ export class DipArbStrategy extends BaseStrategy {
             expectedProfit: expectedProfit * tradeAmount,
           })
           round.leg1Executed = false
-          this.arbRounds.push(round)
+          this.pushArbRound(round)
           return
         }
       } catch {
@@ -567,7 +575,7 @@ export class DipArbStrategy extends BaseStrategy {
           this.log(`Insufficient depth: dipped=$${depthDipped.maxFillableUSD.toFixed(2)}, complement=$${depthComplement.maxFillableUSD.toFixed(2)} — skipping`)
           rejectionTracker.record('liquidity', 'dip', `depth too thin: $${maxFillable.toFixed(2)}`)
           round.leg1Executed = false
-          this.arbRounds.push(round)
+          this.pushArbRound(round)
           return
         }
 
@@ -595,7 +603,7 @@ export class DipArbStrategy extends BaseStrategy {
       if (!leg1Result.success) {
         activityLogger.logError(`Leg 1 failed: ${leg1Result.error}`)
         round.leg1Executed = false
-        this.arbRounds.push(round)
+        this.pushArbRound(round)
         return
       }
 
@@ -661,7 +669,7 @@ export class DipArbStrategy extends BaseStrategy {
             }
 
             round.leg2Executed = false
-            this.arbRounds.push(round)
+            this.pushArbRound(round)
             return
           }
           leg2Price = freshComplement
@@ -723,7 +731,7 @@ export class DipArbStrategy extends BaseStrategy {
         }
 
         round.leg2Executed = false
-        this.arbRounds.push(round)
+        this.pushArbRound(round)
         return
       }
 
@@ -878,11 +886,11 @@ export class DipArbStrategy extends BaseStrategy {
         }
       }
 
-      this.arbRounds.push(round)
+      this.pushArbRound(round)
     } catch (error) {
       this.logError('Arb trade execution failed', error)
       activityLogger.logError('Arb trade failed', error)
-      this.arbRounds.push(round)
+      this.pushArbRound(round)
     } finally {
       this.activeTrades--
     }

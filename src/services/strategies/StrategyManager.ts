@@ -16,6 +16,7 @@ const strategyLoaders: Record<string, () => Promise<BaseStrategy>> = {
   'impulse-sniper': () => import('./ImpulseSniperStrategy').then(m => m.impulseSniperStrategy),
   'liquidation-momentum': () => import('./LiquidationMomentumStrategy').then(m => m.liquidationMomentumStrategy),
   'copy-trading': () => import('./CopyTradingStrategy').then(m => m.copyTradingStrategy),
+  'fade-impulse': () => import('./FadeImpulseStrategy').then(m => m.fadeImpulseStrategy),
 }
 
 export interface StrategyState {

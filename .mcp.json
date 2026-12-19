@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "polymarket": {
+      "command": "node",
+      "args": ["mcp-server/bootstrap.js"],
+      "env": {
+        "NODE_NO_WARNINGS": "1"
+      }
+    },
+    "context7": {
+      "command": "npx",
+      "args": ["-y", "@upstash/context7-mcp"]
+    }
+  }
+}

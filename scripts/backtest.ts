@@ -22,8 +22,6 @@
  *   npx tsx scripts/backtest.ts --help
  */
 
-/* eslint-disable no-console */
-
 import { writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 

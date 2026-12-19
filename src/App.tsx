@@ -92,6 +92,9 @@ const App: React.FC = () => {
       gtcOrderManager.initialize()
       console.log('[App] GTC order manager initialized')
 
+      // Phone bridge (PulseBoard iOS) — no-op unless served from localhost
+      import('@/services/bridge/BotBridge').then(({ botBridge }) => botBridge.start())
+
       // Initialize notification service
       notificationService.initialize()
       console.log('[App] Notification service initialized')

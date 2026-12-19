@@ -679,6 +679,11 @@ export interface DualSideConfig {
   limitPriceOffset: number    // cents below ask for maker status
   maxWaitForFillMs: number    // fill timeout before cancel
   minSignalConfidence: number // minimum signal.confidence to proceed
+  // 5m resolution arb mode
+  fiveMArb: boolean           // independent 5m scanner enabled
+  fiveMMaxCombinedAsk: number // combined ask threshold for 5m arb
+  fiveMScanIntervalMs: number // scan frequency
+  fiveMFillTimeoutMs: number  // fill timeout for 5m entries
 }
 
 // ==========================================
@@ -819,6 +824,7 @@ export type BacktestStrategyType =
   | 'gabagool'
   | 'impulse-sniper'
   | 'llm-prediction'
+  | 'fade-impulse'
 
 /** Strategy-agnostic trade record for unified backtest results */
 export interface UnifiedTradeRecord {
@@ -842,6 +848,21 @@ export interface StrategyBacktestResult {
   dataSource: 'polybacktest' | 'snapshot-recorder' | 'synthetic'
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   config: Record<string, any>
+  /**
+   * Optional strategy-specific diagnostics. For both-sides strategies (Fade Impulse),
+   * tracks how often only one leg filled — the naked-directional "loss tail" that
+   * the "guaranteed 86%" framing hand-waves as "a stop loss handles it".
+   */
+  unpairedFillStats?: UnpairedFillStats
+}
+
+export interface UnpairedFillStats {
+  totalEntries: number      // trades that opened (favorite leg filled)
+  pairedEntries: number     // both legs filled — true hedged arb
+  unpairedEntries: number   // only favorite leg filled — naked directional exposure
+  unpairedRate: number      // unpairedEntries / totalEntries
+  pairedPnl: number         // P&L from paired entries
+  unpairedPnl: number       // P&L from unpaired entries (the real risk tail)
 }
 
 /** Aggregated results from multi-strategy backtest run */

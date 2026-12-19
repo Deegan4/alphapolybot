@@ -38,6 +38,7 @@ export class RealtimeService {
   private lastMessageTime = 0
   private messageCount = 0
   private initialSubscribed = false
+  private l2TrackerModule: { l2OrderBookTracker: typeof import('@/services/trading/L2OrderBookTracker').l2OrderBookTracker } | null = null
 
   private priceCallbacks = new Set<PriceUpdateCallback>()
   private connectionCallbacks = new Set<ConnectionCallback>()
@@ -287,7 +288,7 @@ export class RealtimeService {
     // CLOB book events can carry full snapshots or deltas via 'changes' array
     // Format: { event_type: 'book', asset_id, bids: [...], asks: [...] }
     //    or:  { event_type: 'book', asset_id, changes: [{ price, side, size }] }
-    import('@/services/trading/L2OrderBookTracker').then(({ l2OrderBookTracker }) => {
+    const processBook = ({ l2OrderBookTracker }: typeof this.l2TrackerModule & object) => {
       if (!l2OrderBookTracker.isTracking(assetId)) return
 
       const bids = evt.bids as Array<{ price: string; size: string }> | undefined
@@ -312,7 +313,16 @@ export class RealtimeService {
           })),
         )
       }
-    }).catch(() => {})
+    }
+
+    if (this.l2TrackerModule) {
+      processBook(this.l2TrackerModule)
+    } else {
+      import('@/services/trading/L2OrderBookTracker').then(mod => {
+        this.l2TrackerModule = mod
+        processBook(mod)
+      }).catch(() => {})
+    }
   }
 
   private handleLastTradePrice(evt: Record<string, unknown>): void {

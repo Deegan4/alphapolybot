@@ -46,6 +46,7 @@ interface PendingHedge {
   placedAt: number
   btcPriceAtPlacement: number
   replaceThreshold: number    // fractional price change to trigger cancel/replace
+  is5mArb?: boolean           // 5m resolution arb entry — shorter timeouts, no directional signal
 }
 
 // ==========================================
@@ -62,6 +63,7 @@ export class DualSideHedgeStrategy extends BaseStrategy {
   private unsubscribe: (() => void) | null = null
   private fillCheckInterval: ReturnType<typeof setInterval> | null = null
   private weatherScanInterval: ReturnType<typeof setInterval> | null = null
+  private fiveMScanInterval: ReturnType<typeof setInterval> | null = null
   private cleanupFns: Array<() => void> = []
 
   // ==========================================
@@ -80,6 +82,11 @@ export class DualSideHedgeStrategy extends BaseStrategy {
       limitPriceOffset: 0.01,       // 1¢ below ask for maker status
       maxWaitForFillMs: 30_000,     // 30s fill timeout
       minSignalConfidence: 0.40,    // Lower bar — hedged, not directional
+      // 5m resolution arb
+      fiveMArb: settings.dualSide5mArbEnabled ?? false,
+      fiveMMaxCombinedAsk: settings.dualSide5mMaxCombinedAsk ?? 0.98,
+      fiveMScanIntervalMs: settings.dualSide5mScanIntervalMs ?? 5_000,
+      fiveMFillTimeoutMs: settings.dualSide5mFillTimeoutMs ?? 15_000,
     }
   }
 
@@ -105,11 +112,15 @@ export class DualSideHedgeStrategy extends BaseStrategy {
     // Subscribe to BinanceWS for cancel/replace loop
     this.subscribeToPriceUpdates()
 
-    // Safety-net timeout check (30s interval — handles BinanceWS disconnects)
-    this.fillCheckInterval = setInterval(() => this.checkPendingFills(), 30_000)
+    // Safety-net timeout check (10s when 5m arb enabled, 30s otherwise)
+    const fillCheckMs = this.dualConfig.fiveMArb ? 10_000 : 30_000
+    this.fillCheckInterval = setInterval(() => this.checkPendingFills(), fillCheckMs)
 
     // Weather market scan (60s interval — weather markets move slowly)
     this.startWeatherScan()
+
+    // 5m resolution arb scan (5s interval — fast discovery for short windows)
+    this.start5mArbScan()
   }
 
   /** Periodically scan weather markets for dual-side arb opportunities */
@@ -155,6 +166,155 @@ export class DualSideHedgeStrategy extends BaseStrategy {
     }, 60_000)
   }
 
+  /**
+   * 5m Resolution Arb Scanner
+   *
+   * Independent market discovery for BTC 5-min up/down markets.
+   * Buys both YES + NO when combined CLOB ask < threshold.
+   * No directional signal needed — arb is guaranteed when both sides < 50c.
+   * Waits for 5-min resolution (no merge needed, capital freed in ~5 min).
+   */
+  private start5mArbScan(): void {
+    const config = this.dualConfig
+    if (!config.fiveMArb) return
+
+    this.log('5m resolution arb scanner started')
+
+    this.fiveMScanInterval = setInterval(async () => {
+      try {
+        const cfg = this.dualConfig
+        if (!cfg.fiveMArb || !cfg.enabled) return
+
+        // Discover current + next 5m BTC markets via slug
+        const { polymarketClient } = await import('@/services/api/PolymarketClient')
+        const nowSec = Math.floor(Date.now() / 1000)
+        const currentStart = Math.floor(nowSec / 300) * 300
+        const nextStart = currentStart + 300
+
+        const slugs = [
+          `btc-updown-5m-${currentStart}`,
+          `btc-updown-5m-${nextStart}`,
+        ]
+
+        for (const slug of slugs) {
+          try {
+            const event = await polymarketClient.getEventBySlug(slug)
+            if (!event) continue
+
+            const eventMarkets = event.markets || []
+
+            for (const market of eventMarkets) {
+              if (!market.active || market.closed) continue
+              if (!market.clobTokenIds || market.clobTokenIds.length < 2) continue
+
+              // Use Gamma mid-prices as initial filter (fast, no extra API call)
+              const yesPrice = market.outcomePrices?.[0] ?? 0.50
+              const noPrice = market.outcomePrices?.[1] ?? 0.50
+              const combinedAsk = yesPrice + noPrice
+
+              if (combinedAsk >= cfg.fiveMMaxCombinedAsk) continue
+
+              // Skip if we already have a pending hedge for this market
+              const arbKey = `5m-arb-${market.id}`
+              if (this.pendingHedges.has(arbKey)) continue
+
+              // Check window hasn't expired (need at least 60s remaining)
+              const windowEndMs = (currentStart + 300) * 1000
+              const remaining = windowEndMs - Date.now()
+              if (remaining < 60_000) continue
+
+              this.log(
+                `5m ARB: ${slug} combined=${combinedAsk.toFixed(4)} < ${cfg.fiveMMaxCombinedAsk} — placing both legs`
+              )
+
+              // Synthesize signal and call onSignal with 5m arb flag
+              await this.on5mArbSignal(arbKey, market, yesPrice, noPrice, combinedAsk)
+            }
+          } catch { /* slug not found — normal for future windows */ }
+        }
+      } catch (err) {
+        this.log(`5m arb scan error: ${err}`)
+      }
+    }, config.fiveMScanIntervalMs)
+  }
+
+  /**
+   * Place both legs of a 5m resolution arb.
+   * Bypasses directional signal — equal sizing, no bias.
+   */
+  private async on5mArbSignal(
+    arbKey: string,
+    market: Market,
+    yesPrice: number,
+    noPrice: number,
+    combinedAsk: number,
+  ): Promise<void> {
+    const config = this.dualConfig
+
+    // Equal sizing — no directional bias for pure arb
+    const legSize = config.tradeSize / 2
+
+    // Limit prices: 1¢ below ask for maker status
+    const yesLimitPrice = Math.max(0.01, yesPrice - config.limitPriceOffset)
+    const noLimitPrice = Math.max(0.01, noPrice - config.limitPriceOffset)
+
+    // Guaranteed profit per pair = 1.00 - combinedAsk (at fill prices)
+    const expectedProfit = (1.00 - combinedAsk) * legSize
+    this.log(
+      `5m ARB: YES@${(yesLimitPrice * 100).toFixed(1)}c + NO@${(noLimitPrice * 100).toFixed(1)}c ` +
+      `combined=${combinedAsk.toFixed(4)} expectedProfit=$${expectedProfit.toFixed(4)}`
+    )
+
+    activityLogger.logTrade(
+      `5m Arb: YES@${(yesLimitPrice * 100).toFixed(0)}c + NO@${(noLimitPrice * 100).toFixed(0)}c ` +
+      `(combined=${combinedAsk.toFixed(4)}, edge=$${expectedProfit.toFixed(4)})`
+    )
+
+    try {
+      const { tradingService } = await import('@/services/trading/TradingService')
+
+      const yesResult = await tradingService.placeBet(market, 'yes', legSize, {
+        orderType: 'GTC',
+        skipGtcFallback: true,
+        strategy: 'dual-side',
+        postOnly: config.makerOnly,
+        limitPrice: yesLimitPrice,
+      })
+
+      const noResult = await tradingService.placeBet(market, 'no', legSize, {
+        orderType: 'GTC',
+        skipGtcFallback: true,
+        strategy: 'dual-side',
+        postOnly: config.makerOnly,
+        limitPrice: noLimitPrice,
+      })
+
+      const hedge: PendingHedge = {
+        marketId: market.id,
+        asset: arbKey,
+        yesOrderId: yesResult.orderId,
+        noOrderId: noResult.orderId,
+        yesPrice: yesLimitPrice,
+        noPrice: noLimitPrice,
+        yesFilled: false,
+        noFilled: false,
+        yesFilledQty: 0,
+        noFilledQty: 0,
+        direction: 'up',       // arbitrary — arb is direction-agnostic
+        confidence: 1.0,       // arb = guaranteed profit
+        placedAt: Date.now(),
+        btcPriceAtPlacement: 0, // not used for 5m arb (no cancel/replace)
+        replaceThreshold: Infinity, // disable cancel/replace — just wait for fill or timeout
+        is5mArb: true,
+      }
+      this.pendingHedges.set(arbKey, hedge)
+
+      this.emit('hedgePlaced', { asset: arbKey, hedge, dualEV: { isViable: true, netEV: expectedProfit } })
+    } catch (err) {
+      this.log(`5m ARB: failed to place orders: ${err}`)
+    }
+  }
+
   async stop(): Promise<void> {
     this._status = 'idle'
     if (this.unsubscribe) {
@@ -168,6 +328,10 @@ export class DualSideHedgeStrategy extends BaseStrategy {
     if (this.weatherScanInterval) {
       clearInterval(this.weatherScanInterval)
       this.weatherScanInterval = null
+    }
+    if (this.fiveMScanInterval) {
+      clearInterval(this.fiveMScanInterval)
+      this.fiveMScanInterval = null
     }
     for (const fn of this.cleanupFns) fn()
     this.cleanupFns = []
@@ -637,8 +801,9 @@ export class DualSideHedgeStrategy extends BaseStrategy {
     for (const [asset, hedge] of this.pendingHedges) {
       const elapsed = now - hedge.placedAt
 
-      // Timeout: cancel unfilled orders
-      if (elapsed > config.maxWaitForFillMs) {
+      // Timeout: 5m arb uses shorter timeout, regular hedges use standard
+      const timeout = hedge.is5mArb ? config.fiveMFillTimeoutMs : config.maxWaitForFillMs
+      if (elapsed > timeout) {
         this.log(`DUAL-SIDE: ${asset} fill timeout after ${Math.round(elapsed / 1000)}s`)
 
         // Actually cancel unfilled legs

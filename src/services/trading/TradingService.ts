@@ -383,6 +383,7 @@ export class TradingService {
           this.lastOrderTime = Date.now()
           this.inFlightTrades.delete(tradeId)
           riskManager.recordTradeResult(true)
+
           // Track per-market exposure for concentration limits
           if (request.side === 'BUY') {
             riskManager.recordMarketExposure(request.marketSlug, orderDollarValue)

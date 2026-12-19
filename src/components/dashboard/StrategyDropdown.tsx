@@ -14,6 +14,7 @@ const SHORT_NAMES: Record<string, string> = {
   'dip-arb': 'Dip Arb',
   'dual-side': 'Dual-Side',
   'gabagool': 'Gabagool',
+  'fade-impulse': 'Fade Impulse',
 }
 
 /** Subtitle descriptions for each strategy */
@@ -22,12 +23,13 @@ const SUBTITLES: Record<string, string> = {
   'btc-updown': '1h/4h crypto (core)',
   'project-fw': 'Spread arb (rare)',
   'dip-arb': 'Dip arb (rare)',
-  'dual-side': 'Maker hedge (needs Crypto Up/Down)',
+  'dual-side': 'Maker hedge + 5m resolution arb',
   'gabagool': 'Merge arb (needs Crypto Up/Down)',
+  'fade-impulse': '5m/15m contrarian (polyrec)',
 }
 
 /** Display order — most likely to trade first */
-const STRATEGY_ORDER = ['llm-prediction', 'btc-updown', 'dual-side', 'gabagool', 'project-fw', 'dip-arb']
+const STRATEGY_ORDER = ['llm-prediction', 'btc-updown', 'dual-side', 'gabagool', 'fade-impulse', 'project-fw', 'dip-arb']
 
 const STATUS_DOT: Record<string, string> = {
   running: 'bg-agent-green',

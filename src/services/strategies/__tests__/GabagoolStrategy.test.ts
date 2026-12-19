@@ -1047,14 +1047,15 @@ describe('GabagoolStrategy', () => {
 
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       ;(strategy as any).realtimeServiceRef = {
-        getPrice: () => ({ ask: 0.40, bid: 0.30, mid: 0.35, spread: 0.10, timestamp: new Date() }),
+        // Bid so low that recoverable < 20% of cost → skip
+        getPrice: () => ({ ask: 0.10, bid: 0.08, mid: 0.09, spread: 0.02, timestamp: new Date() }),
         isStale: () => false,
       }
 
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       await (strategy as any).recycleOrphanedPosition(acc)
 
-      // recoverable = 0.30 * 10 = $3 < 0.80 * $4.50 = $3.60, skip
+      // recoverable = 0.08 * 10 = $0.80 < 0.20 * $4.50 = $0.90, skip
       expect(mockPlaceBet).not.toHaveBeenCalled()
     })
 
@@ -1070,6 +1071,43 @@ describe('GabagoolStrategy', () => {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       await (strategy as any).recycleOrphanedPosition(acc)
       expect(mockPlaceBet).not.toHaveBeenCalled()
+    })
+  })
+
+  describe('opportunity tracking', () => {
+    let oppStrategy: GabagoolStrategy
+    beforeEach(() => { oppStrategy = new GabagoolStrategy() })
+
+    it('starts empty', () => {
+      const s = oppStrategy.getOpportunityStats()
+      expect(s.scans).toBe(0)
+      expect(s.subDollarRate).toBe(0)
+      expect(s.subMarginRate).toBe(0)
+      expect(s.minAskSum).toBe(Infinity)
+    })
+
+    it('classifies observations by threshold and tracks the tightest ask sum', () => {
+      // margin 0.96: an arb is only profitable when combined ask < 0.96
+      oppStrategy.recordOpportunity(1.02, 0.96) // above $1 — no edge at all
+      oppStrategy.recordOpportunity(0.99, 0.96) // sub-$1 but NOT profitable (still > margin)
+      oppStrategy.recordOpportunity(0.94, 0.96) // genuinely profitable
+      oppStrategy.recordOpportunity(0.90, 0.96) // genuinely profitable, tightest
+
+      const s = oppStrategy.getOpportunityStats()
+      expect(s.scans).toBe(4)
+      expect(s.subDollar).toBe(3)            // 0.99, 0.94, 0.90
+      expect(s.subMargin).toBe(2)            // 0.94, 0.90 — the real opportunity count
+      expect(s.minAskSum).toBeCloseTo(0.90)
+      expect(s.subDollarRate).toBeCloseTo(0.75)
+      expect(s.subMarginRate).toBeCloseTo(0.50)
+    })
+
+    it('demonstrates sub-$1 ≠ profitable — the buy-both-sides gap is narrower than it looks', () => {
+      // A market that frequently sits just under $1.00 still offers almost no real edge.
+      for (let i = 0; i < 100; i++) oppStrategy.recordOpportunity(0.985, 0.96)
+      const s = oppStrategy.getOpportunityStats()
+      expect(s.subDollarRate).toBe(1)        // "under 100c" looks great...
+      expect(s.subMarginRate).toBe(0)        // ...but zero of it clears the margin
     })
   })
 })

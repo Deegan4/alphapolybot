@@ -98,13 +98,6 @@ const CATEGORY_FEE_MULTIPLIERS: Record<MarketCategory, number> = {
   unknown:   2500,   // Worst-case assumption (crypto rate)
 }
 
-/** Legacy constant — kept for backward compatibility with tests */
-const DYNAMIC_FEE_MULTIPLIER = 2500
-
-/** Legacy constant — no longer used after March 30 fee expansion */
-const STANDARD_MARKET_FEE_BPS = 100
-
-
 // ==========================================
 // DYNAMIC FEE SERVICE
 // ==========================================

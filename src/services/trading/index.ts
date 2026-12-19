@@ -28,3 +28,4 @@ export { MoonDevSentimentService, moonDevSentimentService } from './MoonDevSenti
 export { L2OrderBookTracker, l2OrderBookTracker, type L2Snapshot, type L2Level, type DepthImbalance, type QueuePosition, type LiquidityWall } from './L2OrderBookTracker'
 export { OrderFlowImbalanceService, orderFlowImbalanceService, type OrderFlowSnapshot, type FlowImbalanceSignal } from './OrderFlowImbalanceService'
 export { MarketFeeCache, marketFeeCache, type FeeRateInfo, type ViabilityResult, type MarketDuration } from './MarketFeeCache'
+export { OrderBookAnalyticsService, orderBookAnalyticsService, type LatDirSignal, type MicropriceResult, type EatFlowResult, type OBSlopeResult, type VolumeSpikeResult } from './OrderBookAnalyticsService'

@@ -107,6 +107,19 @@ interface FillRateState {
   totalOrders: number
 }
 
+/**
+ * Tracks how often the live market actually presents a profitable merge-arb edge.
+ * Gabagool's whole premise — buy YES+NO for < $1.00, merge for $1.00 — only works
+ * when the combined ask dips below the profit margin. This makes "opportunities are
+ * rare on liquid markets" (CLAUDE.md) a measured number instead of a guess.
+ */
+interface OpportunityStats {
+  scans: number       // evaluation cycles with valid two-sided ask prices
+  subDollar: number   // combined ask < 1.00 (any theoretical merge edge)
+  subMargin: number   // combined ask < minProfitMargin (actually profitable threshold)
+  minAskSum: number   // tightest combined ask observed (Infinity if none)
+}
+
 // ==========================================
 // STRATEGY
 // ==========================================
@@ -129,6 +142,9 @@ export class GabagoolStrategy extends BaseStrategy {
   // Fill-rate feedback state (shared across all windows)
   private fillRate: FillRateState = { emaFillLatencyMs: 5000, totalFills: 0, totalOrders: 0 }
   private static readonly FILL_EMA_ALPHA = 0.3  // Weight of new observation
+
+  // Opportunity tracking (shared across all windows, reset on stop)
+  private opportunity: OpportunityStats = { scans: 0, subDollar: 0, subMargin: 0, minAskSum: Infinity }
 
   // ==========================================
   // CONFIG
@@ -213,6 +229,7 @@ export class GabagoolStrategy extends BaseStrategy {
     this.orderSideMap.clear()
     this.orderPlacedAt.clear()
     this.realtimeServiceRef = null
+    this.opportunity = { scans: 0, subDollar: 0, subMargin: 0, minAskSum: Infinity }
 
     this.log('Gabagool strategy stopped')
   }
@@ -343,7 +360,7 @@ export class GabagoolStrategy extends BaseStrategy {
    * When one side fills but the other hasn't, we have directional BTC exposure.
    * Hedge on Hyperliquid to neutralize until the paired fill arrives.
    */
-  private async manageHedge(acc: WindowAccumulator, fillSide: 'yes' | 'no', fillCostUSD: number): Promise<void> {
+  private async manageHedge(acc: WindowAccumulator, _fillSide: 'yes' | 'no', _fillCostUSD: number): Promise<void> {
     const config = this.gabagoolConfig
 
     // Only hedge if imbalance exceeds threshold and we don't already have a hedge
@@ -697,6 +714,11 @@ export class GabagoolStrategy extends BaseStrategy {
 
     if (yesAsk <= 0 || noAsk <= 0) return
 
+    // Opportunity tracking: count how often the market actually presents a
+    // sub-$1.00 / sub-margin combined ask, before any order gating. Measures the
+    // real frequency of the edge Gabagool depends on.
+    this.recordOpportunity(yesAsk + noAsk, config.minProfitMargin)
+
     // Check staleness (per-duration: 30s for short, relaxed for longer windows)
     const stalenessMs = acc.duration === '4h' ? 60_000 : 30_000
     if (this.realtimeServiceRef.isStale?.(acc.yesTokenId, stalenessMs)) return
@@ -962,7 +984,10 @@ export class GabagoolStrategy extends BaseStrategy {
 
     if (orphanQty <= 0) return
 
-    // Only sell if we can recover meaningful capital (> 80% of cost)
+    // Sell orphan if we can recover any meaningful capital (> 20% of cost).
+    // Previous 80% threshold was unrealistic — when one side fills, the other
+    // side's bid typically drops to 10-40% of cost. Recovering 20-40% is better
+    // than holding to expiry on a 50/50 coin flip.
     const tokenId = orphanSide === 'yes' ? acc.yesTokenId : acc.noTokenId
     if (!this.realtimeServiceRef) return
 
@@ -970,7 +995,7 @@ export class GabagoolStrategy extends BaseStrategy {
     if (!priceData?.bid || priceData.bid <= 0) return
 
     const recoverable = priceData.bid * orphanQty
-    if (recoverable < orphanCost * 0.80) {
+    if (recoverable < orphanCost * 0.20) {
       this.log(`Recycle skip: ${orphanSide} bid ${priceData.bid.toFixed(3)} too low (would recover $${recoverable.toFixed(2)} vs cost $${orphanCost.toFixed(2)})`)
       return
     }
@@ -1106,6 +1131,34 @@ export class GabagoolStrategy extends BaseStrategy {
   /** Expose fill rate for dashboard/testing */
   getFillRate(): FillRateState {
     return { ...this.fillRate }
+  }
+
+  /**
+   * Record one market observation for opportunity tracking.
+   * @param askSum combined best ask (yesAsk + noAsk)
+   * @param minProfitMargin pair-cost target below which a merge is profitable
+   */
+  recordOpportunity(askSum: number, minProfitMargin: number): void {
+    this.opportunity.scans++
+    if (askSum < 1.0) this.opportunity.subDollar++
+    if (askSum < minProfitMargin) this.opportunity.subMargin++
+    if (askSum < this.opportunity.minAskSum) this.opportunity.minAskSum = askSum
+  }
+
+  /**
+   * Expose opportunity stats for dashboard/testing. Turns "merge opportunities are
+   * rare on liquid markets" into a measured rate: subMargin / scans.
+   */
+  getOpportunityStats(): OpportunityStats & { subDollarRate: number; subMarginRate: number } {
+    const { scans, subDollar, subMargin, minAskSum } = this.opportunity
+    return {
+      scans,
+      subDollar,
+      subMargin,
+      minAskSum,
+      subDollarRate: scans > 0 ? subDollar / scans : 0,
+      subMarginRate: scans > 0 ? subMargin / scans : 0,
+    }
   }
 }
 

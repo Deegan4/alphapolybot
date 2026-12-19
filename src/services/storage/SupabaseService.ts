@@ -83,7 +83,7 @@ export class SupabaseService {
         this.flushTimer = setInterval(() => this.flush(), SupabaseService.FLUSH_INTERVAL_MS)
         console.log('[Supabase] Connected to training data backend')
       })
-      .catch((err: unknown) => {
+      .catch((_err: unknown) => {
         console.log('[Supabase] Unreachable — cloud sync disabled (local-only mode)')
       })
   }
