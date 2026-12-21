@@ -148,6 +148,7 @@ It covers the strategies, the layered architecture, the risk stack, the test sui
 - **Fees are Θ × contracts × p × (1 − p)** (Θ = 0.095 at tier 1, published per market as `feeCoefficient`): about 4.75% of the stake at 50¢. Kelly sizing and take-profit / time-exit decisions use it (`pmusFees.ts`).
 - **Orders need whole contracts** unless a market's `minimumTradeQty` is below 1, so order sizes are rounded down to that step.
 - **Maker-first entries (opt-in, Settings → Trading → Order Execution).** Makers pay no fee at tier 1, so buys can rest as post-only GTD orders one cent inside the spread instead of paying the taker fee. A one-sided book or a post-only rejection falls back to the normal taker order. The Settings panel shows the maker fill rate, average time to fill and the taker fees avoided (`MakerFillTracker.ts`), so you can judge whether the savings beat the missed fills, overall and per strategy. Maker-first can then be switched off for individual strategies (LLM, BTC Up/Down, Micro) while staying on for the rest. When a maker entry expires, any partial fill is tracked as a position, and the remainder is bought with a normal order if the ask is within the chase limit (default 2¢) of the maker price. In the last 5 minutes of a market window the limit widens linearly to 2.5× (capped at 5¢); after the window closes there is no chase, and maker-first is skipped entirely when a resting order would outlive the window.
+- **Crypto Up/Down spot prices** come from Coinbase's public WebSocket (`CoinbaseWSService.ts`, no key). The markets settle on a USD index (BRTI for BTC) that Coinbase feeds, while the Binance stream is USDT. RTDS and Binance take over while Coinbase is down, and each source keeps its own price buffer so the two currencies never mix. Settings → API shows the feed's state. `npm run backtest` uses Coinbase trades too; `-- --compare` replays the same windows on Binance.US next to it.
 - **Crypto Up/Down events** use slugs like `btc-updown-15m-2026-11-08-0130z` and publish the window and price to beat in `assetPriceTerms`. There is no 9PM series.
 
 **Dip Arbitrage is shelved.** YES + NO on one market can never cost less than $1. Buying YES across an event's markets is riskless only when they form a complete, mutually exclusive set, and the gateway does not say which events do. Live events include nested markets ("BTC hits $150k before December" and "before January"). The two-leg implementation is kept at `git show f614500:src/services/strategies/DipArbStrategy.ts`. **Frank-Wolfe Arb** is shelved for the same reason plus its international-CLOB code (`git show 9eb00b9:src/services/strategies/`). Shelved strategies keep their settings, are hidden from the dashboard toggles and refuse to start. Copy Trading mirrored public Polygon wallets, which do not exist on Polymarket US, and was removed.
@@ -295,7 +296,7 @@ Before running the bot live, work through [docs/DRY_RUN_CHECKLIST.md](docs/DRY_R
 | **Charts** | Recharts |
 | **LLM** | OpenRouter (multi-model, budget-bucketed) |
 | **Storage** | IndexedDB v4 (6 object stores), Secure encrypted localStorage |
-| **Real-time** | WebSocket (market + user + RTDS + BinanceWS) |
+| **Real-time** | WebSocket (market + user + RTDS + CoinbaseWS + BinanceWS) |
 | **Crypto Prices** | Coinbase API (HMAC-SHA256), BinanceWS |
 | **Testing** | Vitest + jsdom + Testing Library |
 | **CI/CD** | GitHub Actions + Netlify |
@@ -316,7 +317,7 @@ src/
 │   │                   # PolyBacktestClient, PriceOracleService
 │   ├── llm/            # OpenRouterService (multi-model, budget-bucketed)
 │   ├── notifications/  # Toast + Browser + Web Audio
-│   ├── realtime/       # RealtimeService, RTDSService, UserChannelService, BinanceWSService
+│   ├── realtime/       # RealtimeService, RTDSService, UserChannelService, CoinbaseWSService, BinanceWSService
 │   ├── storage/        # IndexedDB v4 (6 object stores)
 │   ├── strategies/     # 4 live + 2 shelved strategies, ShelvedStrategy base, signal engine
 │   │   ├── btcupdown/  # signalEngine, BacktestRunner, HistoricalEnrichment

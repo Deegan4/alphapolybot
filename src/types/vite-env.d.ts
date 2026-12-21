@@ -10,6 +10,7 @@ interface ImportMetaEnv {
   // External data feeds
   readonly VITE_BINANCE_API_URL: string
   readonly VITE_BINANCE_WS_URL: string
+  readonly VITE_COINBASE_WS_URL?: string
   readonly VITE_COINGECKO_API_URL: string
   readonly VITE_RTDS_WS_URL: string
   readonly VITE_GAS_STATION_URL: string

@@ -112,7 +112,7 @@ export function settlePnlPerShare(price: number, won: boolean, feeCoefficient: n
 }
 
 /** Index of the last element with timestamp <= t, or -1 (array sorted ascending) */
-function lastAtOrBefore<T extends { timestamp: number }>(items: T[], t: number): number {
+export function lastAtOrBefore<T extends { timestamp: number }>(items: T[], t: number): number {
   let lo = 0, hi = items.length - 1, ans = -1
   while (lo <= hi) {
     const mid = (lo + hi) >> 1

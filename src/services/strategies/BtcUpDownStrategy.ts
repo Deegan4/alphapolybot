@@ -162,8 +162,18 @@ export class BtcUpDownStrategy extends BaseStrategy {
   private lastTradeTimes = new Map<string, number>()
   /** Sparse oracle-based history (legacy, kept for fallback) */
   private priceHistory = new Map<string, Array<{ price: number; timestamp: number }>>()
-  /** High-frequency 1s price buffer from BinanceWS — 300 entries per asset (~5 min) */
-  private highFreqPrices = new Map<string, Array<{ price: number; timestamp: number }>>()
+  /**
+   * High-frequency 1s price buffers, 300 entries per asset (~5 min), one per
+   * source. Kept apart because Binance quotes USDT and Coinbase USD: a buffer
+   * holding both would show the gap between them as a price move.
+   */
+  private highFreqPrices = {
+    coinbase: new Map<string, Array<{ price: number; timestamp: number }>>(),
+    binance: new Map<string, Array<{ price: number; timestamp: number }>>(),
+  }
+  /** Whether each asset's sparse history was read from Coinbase */
+  private historyOnCoinbase = new Map<string, boolean>()
+  private coinbaseUnsubscribe: (() => void) | null = null
   /** Unsubscribe function for BinanceWS price updates */
   private binanceUnsubscribe: (() => void) | null = null
   /** Cached reference price from market question — keyed by "{asset}:{windowStartMs}" */
@@ -222,7 +232,17 @@ export class BtcUpDownStrategy extends BaseStrategy {
     this.log('Starting BTC Up/Down Strategy (resolution-hold mode)')
     this.setStatus('running')
 
-    // Subscribe to BinanceWS for 1-second high-frequency price data
+    // Coinbase first: its USD prices feed the index these markets settle on
+    try {
+      const { coinbaseWSService } = await import('@/services/realtime/CoinbaseWSService')
+      this.coinbaseUnsubscribe = coinbaseWSService.onPriceUpdate(update =>
+        this.pushHighFreq('coinbase', update.symbol, update.priceUSD, update.timestamp))
+      coinbaseWSService.connect()
+    } catch (error) {
+      this.logError('Coinbase price feed unavailable, using Binance', error)
+    }
+
+    // Subscribe to BinanceWS as the backup 1-second price source
     try {
       const { binanceWSService } = await import('@/services/realtime/BinanceWSService')
       this.binanceUnsubscribe = binanceWSService.onPriceUpdate((update) => {
@@ -230,11 +250,7 @@ export class BtcUpDownStrategy extends BaseStrategy {
         const asset = update.symbol
         if (!asset) return
 
-        const buffer = this.highFreqPrices.get(asset) || []
-        buffer.push({ price: update.priceUSD, timestamp: update.timestamp })
-        // Keep last 300 entries (~5 min at 1s)
-        if (buffer.length > 300) buffer.shift()
-        this.highFreqPrices.set(asset, buffer)
+        this.pushHighFreq('binance', asset, update.priceUSD, update.timestamp)
       })
       this.log('BinanceWS subscribed — 1s price buffer active')
     } catch (error) {
@@ -275,6 +291,11 @@ export class BtcUpDownStrategy extends BaseStrategy {
       this.scanTimeout = null
     }
 
+    if (this.coinbaseUnsubscribe) {
+      this.coinbaseUnsubscribe()
+      this.coinbaseUnsubscribe = null
+    }
+
     // Unsubscribe from BinanceWS
     if (this.binanceUnsubscribe) {
       this.binanceUnsubscribe()
@@ -292,7 +313,8 @@ export class BtcUpDownStrategy extends BaseStrategy {
     this.positionsByWindow.clear()
     this.lastTradeTimes.clear()
     this.priceHistory.clear()
-    this.highFreqPrices.clear()
+    this.highFreqPrices.coinbase.clear()
+    this.highFreqPrices.binance.clear()
     this.windowOpenPriceCache.clear()
     this._lastSignals.clear()
     this.slugToOutcomeMap.clear()
@@ -407,6 +429,23 @@ export class BtcUpDownStrategy extends BaseStrategy {
     }
   }
 
+  private pushHighFreq(source: 'coinbase' | 'binance', asset: string, price: number, timestamp: number): void {
+    const buffers = this.highFreqPrices[source]
+    let buffer = buffers.get(asset) ?? []
+    // After a Coinbase outage, start over rather than read the gap as one jump
+    const last = buffer[buffer.length - 1]
+    if (source === 'coinbase' && last && timestamp - last.timestamp > 60_000) buffer = []
+    buffer.push({ price, timestamp })
+    // Keep last 300 entries (~5 min at 1s)
+    if (buffer.length > 300) buffer.shift()
+    buffers.set(asset, buffer)
+  }
+
+  /** The 1s buffer from the same source as the current price */
+  private highFreqFor(asset: string, priceSource: string): Array<{ price: number; timestamp: number }> {
+    return this.highFreqPrices[priceSource === 'coinbase' ? 'coinbase' : 'binance'].get(asset) ?? []
+  }
+
   /**
    * Synthetic dry-run: when no real markets exist and dry-run is on, fabricate a
    * 15-min market from live price data and run the full analysis pipeline.
@@ -415,7 +454,7 @@ export class BtcUpDownStrategy extends BaseStrategy {
    */
   private async runSyntheticDryRun(asset: 'BTC' | 'ETH' | 'SOL' | 'XRP'): Promise<void> {
     try {
-      const { priceUSD: currentPrice } = await priceOracleService.getPrice(asset)
+      const { priceUSD: currentPrice, source } = await priceOracleService.getPrice(asset)
       // Simulate being ~5 minutes into a 15-min window
       const windowDurationMs = WINDOW_DURATIONS['15m']
       const timeIntoWindowMs = 5 * 60 * 1000
@@ -442,7 +481,7 @@ export class BtcUpDownStrategy extends BaseStrategy {
       }
 
       // Use high-freq buffer if available, else sparse history
-      const highFreq = this.highFreqPrices.get(asset) || []
+      const highFreq = this.highFreqFor(asset, source)
       const history = this.priceHistory.get(asset) || []
       const priceBuffer = highFreq.length >= 10 ? highFreq : history.length > 0 ? history : [
         { price: currentPrice * 0.999, timestamp: Date.now() - 60000 },
@@ -807,16 +846,20 @@ export class BtcUpDownStrategy extends BaseStrategy {
       }
 
       // Fetch live asset price
-      const { priceUSD: currentPrice } = await priceOracleService.getPrice(asset)
+      const { priceUSD: currentPrice, source } = await priceOracleService.getPrice(asset)
 
-      // Update sparse price history (legacy fallback)
+      // Update sparse price history (legacy fallback). It restarts when Coinbase
+      // takes over or drops out, so it never mixes USD and USDT quotes.
+      const onCoinbase = source === 'coinbase'
+      if (this.historyOnCoinbase.get(asset) !== onCoinbase) this.priceHistory.delete(asset)
+      this.historyOnCoinbase.set(asset, onCoinbase)
       const history = this.priceHistory.get(asset) || []
       history.push({ price: currentPrice, timestamp: Date.now() })
       if (history.length > 20) history.shift()
       this.priceHistory.set(asset, history)
 
       // Use high-freq buffer if available, else fall back to sparse history
-      const highFreq = this.highFreqPrices.get(asset) || []
+      const highFreq = this.highFreqFor(asset, source)
       const priceBuffer = highFreq.length >= 10 ? highFreq : history
 
       // === Phase 2b: Regime detection (graduated — no hard block) ===

@@ -3,7 +3,7 @@ import { motion, AnimatePresence } from 'framer-motion'
 import { MatrixCard, MatrixInput, MatrixButton, MatrixToggle, MatrixSelect, MatrixBadge, MatrixNumberInput, AnimatedCounter, MatrixSlider } from '@/components/ui'
 import { useWalletStore, useSettingsStore } from '@/stores'
 import { getRequestMetrics, type BucketMetrics } from '@/services/api'
-import { realtimeService, userChannelService } from '@/services/realtime'
+import { realtimeService, userChannelService, coinbaseWSService } from '@/services/realtime'
 import { makerFillTracker, type MakerFillStats } from '@/services/trading/MakerFillTracker'
 import { strategyManager } from '@/services/strategies'
 import { tradingService, riskManager } from '@/services/trading'
@@ -2405,11 +2405,11 @@ function formatFeedAge(lastMessageAt: number, now = Date.now()): string {
 
 const ApiUsagePanel: React.FC = () => {
   const [m, setM] = useState(() => getRequestMetrics())
-  const [feeds, setFeeds] = useState(() => ({ market: realtimeService.getStatus(), user: userChannelService.getStatus() }))
+  const [feeds, setFeeds] = useState(() => ({ market: realtimeService.getStatus(), user: userChannelService.getStatus(), coinbase: coinbaseWSService.getStatus() }))
   useEffect(() => {
     const id = window.setInterval(() => {
       setM(getRequestMetrics())
-      setFeeds({ market: realtimeService.getStatus(), user: userChannelService.getStatus() })
+      setFeeds({ market: realtimeService.getStatus(), user: userChannelService.getStatus(), coinbase: coinbaseWSService.getStatus() })
     }, 2000)
     return () => window.clearInterval(id)
   }, [])
@@ -2466,6 +2466,12 @@ const ApiUsagePanel: React.FC = () => {
             <td className={cn('text-right', feedStateClass(feeds.user.state))}>{feeds.user.state}</td>
             <td className="text-right">{formatFeedAge(feeds.user.lastMessageAt)}</td>
             <td className="text-right">{feeds.user.hasBalance ? 'balance live' : 'balance via REST'}{feeds.user.stallReconnects > 0 ? `, ${feeds.user.stallReconnects} stall restarts` : ''}</td>
+          </tr>
+          <tr>
+            <td className="py-0.5">Coinbase prices</td>
+            <td className={cn('text-right', feedStateClass(feeds.coinbase.state))}>{feeds.coinbase.state}</td>
+            <td className="text-right">{formatFeedAge(feeds.coinbase.lastMessageAt)}</td>
+            <td className="text-right">{feeds.coinbase.state === 'connected' ? 'Crypto Up/Down spot source' : 'using backup prices'}{feeds.coinbase.stallReconnects > 0 ? `, ${feeds.coinbase.stallReconnects} stall restarts` : ''}</td>
           </tr>
         </tbody>
       </table>

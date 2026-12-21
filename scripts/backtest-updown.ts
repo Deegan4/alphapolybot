@@ -1,22 +1,27 @@
 /**
  * Backtest the Crypto Up/Down signal on finished windows, using only free
  * public data: Polymarket US (reference price, settlement, minute prices) and
- * Binance.US spot trades. No keys needed, nothing is traded.
+ * spot trades from Coinbase (default, as live) or Binance.US. No keys needed, nothing is traded.
  *
  * Usage:
  *   npm run backtest                         # BTC, 15m windows, last 24 hours
  *   npm run backtest -- --asset ETH --hours 48
  *   npm run backtest -- --horizon 5m --hours 24  # 5-minute windows (also: 1h)
  *   npm run backtest -- --asset BTC,ETH,SOL --hours 72 --out results.json
+ *   npm run backtest -- --spot binance        # Binance.US prices instead
+ *   npm run backtest -- --compare             # also replay the same windows on the other venue
  */
 import { writeFileSync } from 'node:fs'
 import {
-  DEFAULT_REPLAY_CONFIG, readWindow, tradeFromReadings, makerTradeFromReadings, summarize, settlePnlPerShare,
+  DEFAULT_REPLAY_CONFIG, lastAtOrBefore, readWindow, tradeFromReadings, makerTradeFromReadings, summarize, settlePnlPerShare,
   type WindowData, type PricePoint, type ReplayReading, type ReplayTrade,
 } from '../src/services/strategies/btcupdown/exchangeBacktest'
 
 const GATEWAY = 'https://gateway.polymarket.us'
 const BINANCE = 'https://api.binance.us'
+const COINBASE = 'https://api.exchange.coinbase.com'
+type Venue = 'coinbase' | 'binance'
+const VENUE_NAMES: Record<Venue, string> = { coinbase: 'Coinbase', binance: 'Binance.US' }
 /** Spot pair suffix: USD tracks the (USD) settlement index more closely than USDT */
 const QUOTE = 'USD'
 /** Spot trades are fetched in chunks this long */
@@ -34,13 +39,15 @@ function arg(name: string, fallback: string): string {
 }
 
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
-let lastCall = 0
-/** GET JSON, spaced ~4/s, backing off on 429 / transient errors */
+/** Next free request slot per host, so hosts are paced independently */
+const nextSlot = new Map<string, number>()
+/** GET JSON, spaced `gapMs` apart per host, backing off on 429 / transient errors */
 async function getJson<T>(url: string, gapMs = 260): Promise<T | null> {
   for (let attempt = 0; attempt < 6; attempt++) {
-    const wait = lastCall + gapMs - Date.now()
-    if (wait > 0) await sleep(wait)
-    lastCall = Date.now()
+    const host = new URL(url).host
+    const slot = Math.max(Date.now(), nextSlot.get(host) ?? 0)
+    nextSlot.set(host, slot + gapMs)
+    if (slot > Date.now()) await sleep(slot - Date.now())
     try {
       const res = await fetch(url, { signal: AbortSignal.timeout(20_000) })
       if (res.status === 404) return null
@@ -110,8 +117,8 @@ async function loadWindow(asset: Asset, startMs: number): Promise<{ window: Wind
   }
 }
 
-/** Spot trades for [fromMs, toMs), one reading per second at most */
-async function loadTicks(asset: Asset, fromMs: number, toMs: number): Promise<PricePoint[]> {
+/** Binance.US trades for [fromMs, toMs), one reading per second at most */
+async function loadBinanceTicks(asset: Asset, fromMs: number, toMs: number): Promise<PricePoint[]> {
   const ticks: PricePoint[] = []
   for (let start = fromMs; start < toMs; start += TICK_CHUNK_MS) {
     let cursor = start
@@ -134,6 +141,57 @@ async function loadTicks(asset: Asset, fromMs: number, toMs: number): Promise<Pr
   return ticks
 }
 
+interface CoinbaseTrade { trade_id: number; price: string; time: string }
+
+/** First page of trades at or before `cursor` (newest first); throws rather than leave a hole in the data */
+async function coinbasePage(asset: Asset, cursor?: number): Promise<CoinbaseTrade[]> {
+  const page = await getJson<CoinbaseTrade[]>(
+    `${COINBASE}/products/${asset}-USD/trades?limit=1000${cursor ? `&after=${cursor}` : ''}`, 130)
+  if (!page) throw new Error(`Coinbase trades for ${asset} could not be loaded`)
+  return page
+}
+
+/**
+ * Coinbase trades for [fromMs, toMs), last trade of each second. The endpoint
+ * pages by trade id only, so the ids at both ends are found by bisection and
+ * the pages between them are fetched a few at a time.
+ */
+async function loadCoinbaseTicks(asset: Asset, fromMs: number, toMs: number): Promise<PricePoint[]> {
+  const newest = (await coinbasePage(asset))[0]
+  if (!newest) return []
+  /** An id whose trade is at or just after `ms` (within one page) */
+  const idAt = async (ms: number): Promise<number> => {
+    let lo = 1, hi = newest.trade_id
+    while (hi - lo > 1000) {
+      const mid = Math.floor((lo + hi) / 2)
+      const at = (await coinbasePage(asset, mid + 1))[0]
+      if (at && Date.parse(at.time) >= ms) hi = mid
+      else lo = mid
+    }
+    return hi
+  }
+  const [firstId, lastId] = await Promise.all([idAt(fromMs), idAt(toMs)])
+  const cursors: number[] = []
+  for (let c = lastId + 1; c > firstId - 1000; c -= 1000) cursors.push(c)
+  /** second -> [trade id, price], keeping the highest id */
+  const bySecond = new Map<number, [number, number]>()
+  const worker = async () => {
+    for (let c = cursors.pop(); c !== undefined; c = cursors.pop()) {
+      for (const t of await coinbasePage(asset, c)) {
+        const ms = Date.parse(t.time)
+        if (ms < fromMs || ms >= toMs) continue
+        const second = Math.floor(ms / 1000) * 1000
+        const seen = bySecond.get(second)
+        if (!seen || t.trade_id > seen[0]) bySecond.set(second, [t.trade_id, Number(t.price)])
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: 4 }, worker))
+  return [...bySecond].sort((a, b) => a[0] - b[0]).map(([timestamp, [, price]]) => ({ timestamp, price }))
+}
+
+const loadTicks: Record<Venue, typeof loadCoinbaseTicks> = { coinbase: loadCoinbaseTicks, binance: loadBinanceTicks }
+
 const pct = (x: number) => `${(x * 100).toFixed(1)}%`
 const usd = (x: number) => `${x >= 0 ? '+' : '-'}$${Math.abs(x).toFixed(2)}`
 
@@ -144,32 +202,54 @@ async function main() {
   const lastStart = Math.floor(Date.now() / WINDOW_MS) * WINDOW_MS - 2 * WINDOW_MS // settled windows only
   const count = Math.round(hours * 3_600_000 / WINDOW_MS)
   const config = DEFAULT_REPLAY_CONFIG
+  const spot = arg('spot', 'coinbase') as Venue
+  if (!(spot in VENUE_NAMES)) throw new Error('--spot must be coinbase or binance')
+  const other: Venue = spot === 'coinbase' ? 'binance' : 'coinbase'
+  const venues: Venue[] = process.argv.includes('--compare') ? [spot, other] : [spot]
 
   const windows: WindowData[] = []
   let readings: ReplayReading[][] = []
-  const readingsByReference: Record<'exchange' | 'venue', ReplayReading[][]> = { exchange: [], venue: [] }
-  const gaps: number[] = []
+  const replay = {} as Record<Venue, { exchange: ReplayReading[][]; venue: ReplayReading[][]; gaps: number[]; ticks: number }>
+  for (const v of venues) replay[v] = { exchange: [], venue: [], gaps: [], ticks: 0 }
   let missing = 0, disagreements = 0
 
   for (const asset of assets) {
     const firstStart = lastStart - (count - 1) * WINDOW_MS
-    process.stderr.write(`${asset}: loading spot trades for ${hours}h...\n`)
-    const ticks = await loadTicks(asset, firstStart - 10 * 60_000, lastStart + WINDOW_MS)
-    process.stderr.write(`${asset}: ${ticks.length} spot readings; loading ${count} windows...\n`)
-    for (let i = 0; i < count; i++) {
-      const loaded = await loadWindow(asset, firstStart + i * WINDOW_MS)
-      if (!loaded) { missing++; continue }
-      if (loaded.disagreed) disagreements++
-      windows.push(loaded.window)
-      readingsByReference.exchange.push(readWindow(loaded.window, ticks, { ...config, reference: 'exchange' }))
-      readingsByReference.venue.push(readWindow(loaded.window, ticks, { ...config, reference: 'venue' }))
-      const atStart = ticks.filter(t => t.timestamp <= loaded.window.startMs).pop()
-      if (atStart && loaded.window.startMs - atStart.timestamp <= 60_000) {
-        gaps.push((atStart.price - loaded.window.priceToBeat) / loaded.window.priceToBeat)
+    process.stderr.write(`${asset}: loading ${count} windows and ${hours}h of spot trades...\n`)
+    const loadWindows = async () => {
+      const found: WindowData[] = []
+      for (let i = 0; i < count; i++) {
+        const loaded = await loadWindow(asset, firstStart + i * WINDOW_MS)
+        if ((i + 1) % 48 === 0) process.stderr.write(`${asset}: ${i + 1}/${count}\n`)
+        if (!loaded) { missing++; continue }
+        if (loaded.disagreed) disagreements++
+        found.push(loaded.window)
       }
-      if ((i + 1) % 48 === 0) process.stderr.write(`${asset}: ${i + 1}/${count}\n`)
+      return found
     }
+    // Different hosts, each paced on its own, so they can load side by side
+    const [found, ...ticksByVenue] = await Promise.all([
+      loadWindows(),
+      ...venues.map(v => loadTicks[v](asset, firstStart - 10 * 60_000, lastStart + WINDOW_MS)),
+    ] as const)
+    windows.push(...found)
+    venues.forEach((v, k) => {
+      const ticks = ticksByVenue[k]
+      const r = replay[v]
+      r.ticks += ticks.length
+      process.stderr.write(`${asset}: ${ticks.length} ${VENUE_NAMES[v]} readings\n`)
+      for (const w of found) {
+        r.exchange.push(readWindow(w, ticks, { ...config, reference: 'exchange' }))
+        r.venue.push(readWindow(w, ticks, { ...config, reference: 'venue' }))
+        const atStart = lastAtOrBefore(ticks, w.startMs)
+        if (atStart >= 0 && w.startMs - ticks[atStart].timestamp <= 60_000) {
+          r.gaps.push((ticks[atStart].price - w.priceToBeat) / w.priceToBeat)
+        }
+      }
+    })
   }
+  const readingsByReference = replay[spot]
+  const gaps = replay[spot].gaps
 
   const fee = windows[0]?.feeCoefficient ?? DEFAULT_FEE
   const directionRight = (rs: ReplayReading[][]) => {
@@ -193,7 +273,7 @@ async function main() {
   const lines: string[] = []
   lines.push(`Crypto Up/Down backtest: ${assets.join(', ')} · ${HORIZON_MINUTES[HORIZON]}-minute windows · last ${hours}h`)
   lines.push(`Windows with data: ${windows.length} (${missing} missing) · settled Up: ${pct(upShare)} · strongest signal seen: ${pct(maxConfidence)}`)
-  lines.push(`Spot feed (Binance.US ${QUOTE}) vs the exchange's reference price at window start: ${(avgGap * 100).toFixed(3)}% on average, ${(avgAbsGap * 100).toFixed(3)}% typical size`)
+  lines.push(`Spot feed (${VENUE_NAMES[spot]} ${QUOTE}) vs the exchange's reference price at window start: ${(avgGap * 100).toFixed(3)}% on average, ${(avgAbsGap * 100).toFixed(3)}% typical size`)
   lines.push(`Signal direction right — measuring spot against the exchange's reference: ${pct(directionRight(readingsByReference.exchange))}; against the feed's own window-start price: ${pct(directionRight(readingsByReference.venue))}`)
   lines.push(`Everything below uses: ${referenceArg === 'venue' ? "the feed's own window-start price" : "the exchange's reference price"} (--reference ${referenceArg})`)
   if (disagreements > 0) lines.push(`Note: ${disagreements} window(s) where settlement price and paid outcome disagreed (paid outcome used).`)
@@ -252,13 +332,40 @@ async function main() {
     return { lo, hi, readings: n, directionRight: right, avgPrice: price, edgePerShare: edge }
   })
 
+  const comparison = venues.length < 2 ? undefined : venues.flatMap(v => (['exchange', 'venue'] as const).map(reference => {
+    const rs = replay[v][reference]
+    const n = Math.max(1, replay[v].gaps.length)
+    return {
+      spot: v,
+      reference,
+      secondsWithTrades: replay[v].ticks / Math.max(1, assets.length * hours * 3600),
+      typicalGap: replay[v].gaps.reduce((s, g) => s + Math.abs(g), 0) / n,
+      readings: rs.flat().length,
+      directionRight: directionRight(rs),
+      maxConfidence: rs.flat().reduce((m, r) => Math.max(m, r.confidence), 0),
+      sweep: [0.2, 0.3, 0.4, 0.55].map(minConfidence => ({
+        minConfidence,
+        ...summarize(windows.map((w, i) => tradeFromReadings(rs[i], w, { ...config, minConfidence }))
+          .filter((t): t is ReplayTrade => t !== null), windows.length, fee),
+      })),
+    }
+  }))
+  if (comparison) {
+    lines.push('')
+    lines.push(`Same ${windows.length} windows on each price source ("exchange" = measured against the published price to beat, as the live bot does):`)
+    lines.push('  source       measured vs  secs with trades  typical gap  readings  right  strongest | trades, $1/trade result at 20% / 30% / 40% / 55%')
+    for (const c of comparison) {
+      lines.push(`  ${VENUE_NAMES[c.spot].padEnd(11)}  ${c.reference.padEnd(11)}  ${pct(c.secondsWithTrades).padStart(16)}  ${`${(c.typicalGap * 100).toFixed(3)}%`.padStart(11)}  ${String(c.readings).padStart(8)}  ${pct(c.directionRight).padStart(5)}  ${pct(c.maxConfidence).padStart(9)} | ${c.sweep.map(s => `${s.trades}, ${s.trades ? usd(s.pnlPerDollarStaked) : '--'}`).join(' / ')}`)
+    }
+  }
+
   lines.push('')
   lines.push('Limits: order-flow factor not replayed (no historical order books); market prices are one reading per')
-  lines.push('minute; spot ticks are Binance.US while the exchange settles on an index; fills assumed at the shown ask.')
+  lines.push('minute; spot ticks are one venue while the exchange settles on an index; fills assumed at the shown ask.')
   console.log(lines.join('\n'))
 
   if (out) {
-    writeFileSync(out, JSON.stringify({ generatedAt: new Date().toISOString(), assets, hours, config, reference: referenceArg, spotGap: { average: avgGap, typical: avgAbsGap }, directionRight: { exchange: directionRight(readingsByReference.exchange), venue: directionRight(readingsByReference.venue) }, horizon: HORIZON, summary, sweep, makerSweep, bothSides: { minSum, readingsBelowOne: below, readings: sums.length }, buckets, trades: live }, null, 2))
+    writeFileSync(out, JSON.stringify({ generatedAt: new Date().toISOString(), assets, hours, spot, comparison, config, reference: referenceArg, spotGap: { average: avgGap, typical: avgAbsGap }, directionRight: { exchange: directionRight(readingsByReference.exchange), venue: directionRight(readingsByReference.venue) }, horizon: HORIZON, summary, sweep, makerSweep, bothSides: { minSum, readingsBelowOne: below, readings: sums.length }, buckets, trades: live }, null, 2))
     process.stderr.write(`Saved ${out}\n`)
   }
 }
