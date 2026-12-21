@@ -15,7 +15,7 @@ export interface AssetCardProps {
   windowDuration: WindowDuration | null
   marketFound: boolean
   // Binance spot price fallback (shown when Polymarket unavailable)
-  spotPrice?: number           // Live Binance/RTDS spot price
+  spotPrice?: number           // Live Binance/Coinbase spot price
   spotPriceChange?: number     // % change since session start
   spotSparkline?: number[]     // Sparkline from Binance WS
   // Strategy & trade data (unchanged)

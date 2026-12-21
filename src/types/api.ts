@@ -687,30 +687,6 @@ export interface USPositionUpdate {
 }
 
 // ==========================================
-// RTDS (Real-Time Data Socket) TYPES
-// ==========================================
-
-export interface RTDSSubscription {
-  topic: string
-  type: string
-  filters?: string
-}
-
-export interface RTDSMessage<T = unknown> {
-  topic: string
-  type: string
-  timestamp: number
-  payload: T
-}
-
-export interface RTDSCryptoPricePayload {
-  symbol: string
-  price: number
-  change24h?: number
-  volume24h?: number
-}
-
-// ==========================================
 // MEAN REVERSION / COINBASE TYPES
 // ==========================================
 

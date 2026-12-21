@@ -295,7 +295,7 @@ Before running the bot live, work through [docs/DRY_RUN_CHECKLIST.md](docs/DRY_R
 | **Charts** | Recharts |
 | **LLM** | OpenRouter (multi-model, budget-bucketed) |
 | **Storage** | IndexedDB v4 (6 object stores), Secure encrypted localStorage |
-| **Real-time** | WebSocket (market + user + RTDS + BinanceWS) |
+| **Real-time** | WebSocket (market + user + BinanceWS + CoinbaseWS) |
 | **Crypto Prices** | Coinbase API (HMAC-SHA256), BinanceWS |
 | **Testing** | Vitest + jsdom + Testing Library |
 | **CI/CD** | GitHub Actions + Netlify |
@@ -316,7 +316,7 @@ src/
 │   │                   # PolyBacktestClient, PriceOracleService
 │   ├── llm/            # OpenRouterService (multi-model, budget-bucketed)
 │   ├── notifications/  # Toast + Browser + Web Audio
-│   ├── realtime/       # RealtimeService, RTDSService, UserChannelService, BinanceWSService
+│   ├── realtime/       # RealtimeService, UserChannelService, BinanceWSService, CoinbaseWSService
 │   ├── storage/        # IndexedDB v4 (6 object stores)
 │   ├── strategies/     # 4 live + 2 shelved strategies, ShelvedStrategy base, signal engine
 │   │   ├── btcupdown/  # signalEngine, BacktestRunner, HistoricalEnrichment
