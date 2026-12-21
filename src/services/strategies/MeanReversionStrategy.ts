@@ -688,6 +688,14 @@ export class MeanReversionStrategy extends BaseStrategy {
     return Array.from(this.positions.values())
   }
 
+  /** Put back open positions saved before a restart (existing ones win) */
+  restorePositions(positions: SpotPosition[]): void {
+    for (const pos of positions) {
+      const symbol = pos.symbol as MrSymbol
+      if (!this.positions.has(symbol)) this.positions.set(symbol, { ...pos })
+    }
+  }
+
   /** Get the rolling price buffer for a symbol (for chart display) */
   getPriceBuffer(symbol: MrSymbol): number[] {
     return [...(this.priceBuffers.get(symbol) || [])]

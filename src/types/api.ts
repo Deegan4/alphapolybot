@@ -408,6 +408,8 @@ export interface BtcUpDownConfig {
   maxHoldMs: number            // Force exit before resolution (default 840000 = 14min) — auto-scaled for 5m
   // LLM confirmation
   useLLMConfirmation: boolean  // Use LLM to verify signals on hourly+ windows (default false)
+  /** Dry run only: invent a market when none is live, to exercise the pipeline (default on; the hosted runner turns it off) */
+  syntheticDryRun?: boolean
 }
 
 export interface MicroMomentumConfig {

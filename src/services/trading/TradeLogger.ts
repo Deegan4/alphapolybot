@@ -148,10 +148,12 @@ export class TradeLogger {
 
   /**
    * Find a trade record by market and strategy for exit logging.
+   * Strategies log the numeric market id plus the slug, while positions are
+   * keyed by slug, so either one matches.
    */
   findOpenRecord(marketId: string, strategy: string, outcome: string): TradeRecord | undefined {
     return this.records.find(r =>
-      r.marketId === marketId &&
+      (r.marketId === marketId || r.slug === marketId) &&
       r.strategy === strategy &&
       r.outcome === outcome &&
       r.success &&

@@ -352,7 +352,7 @@ export class BtcUpDownStrategy extends BaseStrategy {
         // Synthetic dry-run: fabricate a market from live price data so the full
         // pipeline (signal → gates → sizing → PLM) can be exercised between windows.
         const isDryRun = useSettingsStore.getState().dryRun
-        if (isDryRun && assets.length > 0) {
+        if (isDryRun && assets.length > 0 && this.btcConfig.syntheticDryRun !== false) {
           const syntheticAsset = assets[0] as 'BTC' | 'ETH' | 'SOL' | 'XRP'
           await this.runSyntheticDryRun(syntheticAsset)
           return

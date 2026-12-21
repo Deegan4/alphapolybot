@@ -348,6 +348,8 @@ Configured for Netlify with GitHub Actions CI:
 
 Netlify config in `netlify.toml` handles SPA routing and API proxy paths.
 
+To run the strategies around the clock in dry run on a server, see [docs/HOSTING.md](docs/HOSTING.md).
+
 ## iPhone / mobile web app
 
 AlphaPolyBot is a progressive web app. On an iPhone:
