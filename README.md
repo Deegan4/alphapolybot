@@ -174,7 +174,7 @@ npm install
 
 # Configure
 cp .env.example .env
-# Edit .env: add VITE_WALLET_SEED_PHRASE and VITE_OPENROUTER_API_KEY
+# No keys go in .env: enter them in the app under Settings
 
 # Run
 npm run dev        # Dev server on :4000
@@ -182,14 +182,14 @@ npm run dev        # Dev server on :4000
 
 ### Setup Checklist
 
-1. Create a **dedicated trading wallet** (not your main wallet!)
-2. Fund it with **USDC.e + MATIC** on Polygon
+1. Create an API key at [polymarket.us/developer](https://polymarket.us/developer) (the secret is shown once)
+2. In the app: **Settings > Wallet**, enter the Key ID and Secret Key, then **Test Connection**
 3. Get an **OpenRouter API key** from [openrouter.ai/keys](https://openrouter.ai/keys)
-4. In the app: **Settings > Wallet > Approve Tokens** (3 contracts)
+4. In the app: **Settings > API Keys**, enter the OpenRouter key
 5. Start in **dry run mode** — verify trades in the Activity tab
 6. When confident, disable dry run for live trading
 
-> **Warning**: Use USDC**.e** (bridged), not native USDC. The exchange only sees bridged USDC.e.
+> **Warning**: Never put a key or seed phrase in a variable that starts with `VITE_`. Anyone who opens a built site can read it.
 
 ## Commands
 

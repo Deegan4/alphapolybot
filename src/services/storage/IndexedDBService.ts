@@ -2,13 +2,14 @@ import { openDB, type IDBPDatabase } from 'idb'
 import type { ActivityItem, ArbRound, PendingGtcOrder } from '@/types'
 import type { TrackedPosition } from '@/services/trading/PositionLifecycleManager'
 import type { TradeRecord } from '@/services/trading/TradeLogger'
+import type { PersistedRiskState } from '@/services/trading/RiskManager'
 
 // ==========================================
 // DATABASE SCHEMA
 // ==========================================
 
 const DB_NAME = 'alphapolybot'
-const DB_VERSION = 5
+const DB_VERSION = 6
 
 interface AlphaPolyBotDB {
   activities: {
@@ -40,6 +41,10 @@ interface AlphaPolyBotDB {
     key: string
     value: { marketId: string; predictedProb: number; predictedOutcome: string; timestamp: number; actualOutcome?: string; resolvedAt?: number }
     indexes: { 'by-timestamp': number }
+  }
+  riskState: {
+    key: string
+    value: PersistedRiskState & { id: string }
   }
 }
 
@@ -140,6 +145,11 @@ export class IndexedDBService {
           if (!db.objectStoreNames.contains('calibrationData')) {
             const calStore = db.createObjectStore('calibrationData', { keyPath: 'marketId' })
             calStore.createIndex('by-timestamp', 'timestamp')
+          }
+
+          // Risk state store (v6 — emergency stop and loss history, one record)
+          if (!db.objectStoreNames.contains('riskState')) {
+            db.createObjectStore('riskState', { keyPath: 'id' })
           }
         },
       })
@@ -417,6 +427,28 @@ export class IndexedDBService {
       console.warn('[IndexedDB] Failed to load calibration data:', error)
       return []
     }
+  }
+
+  // ==========================================
+  // RISK STATE (emergency stop + loss history)
+  // ==========================================
+
+  async storeRiskState(state: PersistedRiskState): Promise<void> {
+    if (!this.db?.objectStoreNames.contains('riskState')) return
+    try {
+      await this.db.put('riskState', { ...state, id: 'current' })
+    } catch (error) {
+      console.error('[IndexedDB] Failed to store risk state:', error)
+    }
+  }
+
+  /** Null when nothing is saved. Throws on a read error so the caller can stop trading. */
+  async loadRiskState(): Promise<PersistedRiskState | null> {
+    if (!this.db?.objectStoreNames.contains('riskState')) return null
+    const stored = await this.db.get('riskState', 'current')
+    if (!stored) return null
+    const { id: _id, ...state } = stored
+    return state
   }
 
   // ==========================================

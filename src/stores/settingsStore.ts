@@ -742,6 +742,7 @@ export const useSettingsStore = create<SettingsStore>()(
 
       resetSettings: () => {
         set(DEFAULT_SETTINGS)
+        import('@/services/trading/RiskManager').then(m => m.riskManager.applySettings()).catch(() => {})
       },
     }),
     {
@@ -749,7 +750,8 @@ export const useSettingsStore = create<SettingsStore>()(
       // Encrypted at rest with the device key — this blob holds pmUsSecretKey,
       // coinbaseSecret and openRouterApiKey. Hydration is therefore async;
       // await awaitSettingsHydration() before reading credentials at startup.
-      storage: createEncryptedPersistStorage(),
+      // The named fields are left out when encryption is unavailable.
+      storage: createEncryptedPersistStorage(['openRouterApiKey', 'pmUsSecretKey', 'polyBacktestApiKey', 'coinbaseApiKey', 'coinbaseSecret']),
       version: 31, // Bump when defaults change — triggers migrate()
       migrate: (persisted: unknown, version: number) => {
         const state = persisted as Record<string, unknown>

@@ -14,8 +14,8 @@
  * it does not defend against XSS — that's what the CSP is for.
  *
  * Falls back to no encryption (with a loud warning) when Web Crypto or
- * IndexedDB is unavailable, e.g. an insecure context. Storage keeps working;
- * it just stays plaintext, as it was before.
+ * IndexedDB is unavailable, e.g. an insecure context. Settings still save, but
+ * callers must not write credentials without a key.
  */
 
 const DB_NAME = 'alphapolybot-keyring'
@@ -30,8 +30,8 @@ function warnOnce(reason: string): void {
   if (warned) return
   warned = true
   console.warn(
-    `[DeviceKey] Encryption unavailable (${reason}). Credentials will be stored in ` +
-    `plaintext localStorage. Serve the app over HTTPS or localhost to enable encryption.`
+    `[DeviceKey] Encryption unavailable (${reason}). Credentials will not ` +
+    `be saved. Serve the app over HTTPS or localhost to enable encryption.`
   )
 }
 

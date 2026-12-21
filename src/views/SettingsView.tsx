@@ -1801,8 +1801,8 @@ const BtcUpDownSettings: React.FC = () => {
     openRouterApiKey,
   } = useSettingsStore()
 
-  // OpenRouter key may live in store, localStorage, or env var
-  const hasOpenRouterKey = !!(openRouterApiKey || import.meta.env.VITE_OPENROUTER_API_KEY)
+  // The .env key only works on the local dev server
+  const hasOpenRouterKey = !!(openRouterApiKey || (import.meta.env.DEV && import.meta.env.VITE_OPENROUTER_API_KEY))
 
   const [diagnosing, setDiagnosing] = useState(false)
   const [diagResult, setDiagResult] = useState<string | null>(null)
@@ -2514,7 +2514,7 @@ const APISettings: React.FC = () => {
     openRouterService.setConfig({ model: llmModel })
 
     // Refresh the OpenRouter service with the new API key
-    openRouterService.refreshApiKey()
+    openRouterService.setApiKey(openRouterKey)
 
     setSaved(true)
     setTimeout(() => setSaved(false), 3000)

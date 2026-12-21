@@ -19,7 +19,8 @@ import type {
 
 export class PolyBacktestClient extends BaseApiClient {
   constructor() {
-    const apiKey = import.meta.env.VITE_POLYBACKTEST_API_KEY || ''
+    // .env on the dev server only: a build would publish the key in its JavaScript
+    const apiKey = import.meta.env.DEV ? import.meta.env.VITE_POLYBACKTEST_API_KEY || '' : ''
     super(import.meta.env.VITE_POLYBACKTEST_API_URL || '/api/polybacktest', {
       maxRequestsPerMinute: 60,
       maxRetries: 3,

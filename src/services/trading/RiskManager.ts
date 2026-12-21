@@ -1,4 +1,5 @@
 import { activityLogger } from './ActivityLogger'
+import { indexedDBService } from '@/services/storage/IndexedDBService'
 import { useWalletStore } from '@/stores/walletStore'
 import { useSettingsStore } from '@/stores/settingsStore'
 
@@ -27,6 +28,7 @@ export type RiskCode =
   | 'INSUFFICIENT_BALANCE'
   | 'INSUFFICIENT_GAS'
   | 'EMERGENCY_STOPPED'
+  | 'STATE_LOADING'
   | 'MAX_DRAWDOWN'
   | 'MARKET_CONCENTRATION'
   | 'CATEGORY_CONCENTRATION'
@@ -35,6 +37,16 @@ export interface RiskCheckResult {
   allowed: boolean
   reason?: string
   riskCode?: RiskCode
+}
+
+/** What survives a restart: the stop latch and everything the limits are measured from */
+export interface PersistedRiskState {
+  emergencyStopped: boolean
+  emergencyReason: string
+  consecutiveFailures: number
+  tradeTimestamps: number[]
+  tradePnLs: Array<{ timestamp: number; pnl: number }>
+  peakBalance: number
 }
 
 export interface RiskManagerStatus {
@@ -87,6 +99,10 @@ export class RiskManager {
   private marketExposure = new Map<string, number>() // conditionId → USD exposure
   private categoryExposure = new Map<string, number>() // category → USD exposure
   private marketToCategory = new Map<string, string>() // conditionId → category
+  private readonly overrides: Partial<RiskManagerConfig>
+  /** Saving starts once initialize() runs, so instances made in tests or tools stay in memory */
+  private persistState = false
+  private stateLoading = false
 
   /**
    * Scale an absolute dollar limit for penny trader mode.
@@ -97,14 +113,28 @@ export class RiskManager {
     return pennyMode ? baseLimit * 0.2 : baseLimit
   }
 
-  constructor(config?: Partial<RiskManagerConfig>) {
+  constructor(config: Partial<RiskManagerConfig> = {}) {
+    this.overrides = config
+    this.config = this.readConfig()
+  }
+
+  /**
+   * Re-read limits from the settings store. The singleton is built before the
+   * encrypted settings have loaded, so its first config is only the defaults;
+   * initialize() calls this once the saved limits are available.
+   */
+  applySettings(): void {
+    this.config = this.readConfig()
+  }
+
+  private readConfig(): RiskManagerConfig {
     const settings = useSettingsStore.getState()
     // These limits have no Settings UI yet; read them loosely so a future setting is picked up,
     // otherwise fall back to defaults.
     const extra = settings as unknown as Partial<
       Pick<RiskManagerConfig, 'minMaticForGas' | 'maxDrawdownPercent' | 'maxPerMarketExposure' | 'maxCategoryExposure'>
     >
-    this.config = {
+    return {
       dailyLossLimit: settings.dailyLossLimit ?? DEFAULT_CONFIG.dailyLossLimit,
       weeklyLossLimit: settings.weeklyLossLimit ?? DEFAULT_CONFIG.weeklyLossLimit,
       maxTradesPerHour: settings.maxTradesPerHour ?? DEFAULT_CONFIG.maxTradesPerHour,
@@ -115,15 +145,18 @@ export class RiskManager {
       maxPerMarketExposure: extra.maxPerMarketExposure ?? DEFAULT_CONFIG.maxPerMarketExposure,
       maxCategoryExposure: extra.maxCategoryExposure ?? DEFAULT_CONFIG.maxCategoryExposure,
       enabled: settings.riskManagementEnabled ?? DEFAULT_CONFIG.enabled,
-      ...config,
+      ...this.overrides,
     }
   }
 
   /**
-   * Initialize - subscribe to ActivityLogger for error-rate monitoring
-   * Call this before strategyManager.initialize()
+   * Initialize - apply saved limits, subscribe to ActivityLogger and restore
+   * the state saved before the last restart. Call this after settings and
+   * IndexedDB are ready and before strategyManager.initialize(). Trades are
+   * refused until the returned promise settles.
    */
-  initialize(): void {
+  async initialize(): Promise<void> {
+    this.applySettings()
     this.unsubscribeLogger = activityLogger.subscribe((activity) => {
       // Skip monitoring when risk management is disabled
       if (!this.config.enabled) return
@@ -140,6 +173,48 @@ export class RiskManager {
       maxTradesPerHour: this.config.maxTradesPerHour,
       consecutiveFailureLimit: this.config.consecutiveFailureLimit,
     })
+
+    await this.restoreState()
+  }
+
+  /** Merge the saved state with anything recorded since startup */
+  private async restoreState(): Promise<void> {
+    this.stateLoading = true
+    try {
+      const saved = await indexedDBService.loadRiskState()
+      if (saved) {
+        this.tradeTimestamps = [...saved.tradeTimestamps, ...this.tradeTimestamps]
+        this.tradePnLs = [...saved.tradePnLs, ...this.tradePnLs]
+        this.consecutiveFailures += saved.consecutiveFailures
+        this.peakBalance = Math.max(this.peakBalance, saved.peakBalance)
+        if (saved.emergencyStopped && !this._emergencyStopped) {
+          this._emergencyStopped = true
+          this._emergencyReason = saved.emergencyReason
+          activityLogger.logWarning(`Emergency stop still active from before the restart: ${saved.emergencyReason}`)
+        }
+      }
+    } catch (error) {
+      // Unknown history: stay stopped until a person looks, rather than trade with reset limits
+      console.error('[RiskManager] Could not read saved risk state:', error)
+      this._emergencyStopped = true
+      this._emergencyReason = 'Saved risk history could not be read. Check recent trades, then reset.'
+      activityLogger.logWarning(`EMERGENCY STOP: ${this._emergencyReason}`)
+    } finally {
+      this.stateLoading = false
+      this.persistState = true
+    }
+  }
+
+  private saveState(): void {
+    if (!this.persistState) return
+    void indexedDBService.storeRiskState({
+      emergencyStopped: this._emergencyStopped,
+      emergencyReason: this._emergencyReason,
+      consecutiveFailures: this.consecutiveFailures,
+      tradeTimestamps: [...this.tradeTimestamps],
+      tradePnLs: [...this.tradePnLs],
+      peakBalance: this.peakBalance,
+    })
   }
 
   /**
@@ -150,6 +225,10 @@ export class RiskManager {
     // Risk management disabled: skip all checks
     if (!this.config.enabled) {
       return { allowed: true }
+    }
+
+    if (this.stateLoading) {
+      return { allowed: false, reason: 'Risk history is still loading', riskCode: 'STATE_LOADING' }
     }
 
     // 1. Emergency stop latch
@@ -184,8 +263,10 @@ export class RiskManager {
 
     // 4. Daily loss limit (rolling 24h window, scaled for penny mode)
     const oneDayAgo = Date.now() - 24 * 60 * 60 * 1000
-    this.tradePnLs = this.tradePnLs.filter(t => t.timestamp > oneDayAgo)
-    const totalPnl = this.tradePnLs.reduce((sum, t) => sum + t.pnl, 0)
+    // Older entries stay: the weekly limit below needs them (pruneInMemory drops them after 7 days)
+    const totalPnl = this.tradePnLs
+      .filter(t => t.timestamp > oneDayAgo)
+      .reduce((sum, t) => sum + t.pnl, 0)
     const effectiveDailyLimit = this.getPennyScaledLimit(this.config.dailyLossLimit)
     if (totalPnl <= -effectiveDailyLimit) {
       this.emergencyStop(`Daily loss limit reached: $${Math.abs(totalPnl).toFixed(2)} lost`)
@@ -231,6 +312,7 @@ export class RiskManager {
     // Update peak balance tracking
     if (currentBalance > this.peakBalance) {
       this.peakBalance = currentBalance
+      this.saveState()
     }
 
     // 5b. Per-market concentration check
@@ -281,24 +363,31 @@ export class RiskManager {
    */
   recordTradeAttempt(): void {
     this.tradeTimestamps.push(Date.now())
+    this.saveState()
   }
 
   /**
    * Record trade outcome (success/failure + P&L)
+   *
+   * P&L always counts toward the loss limits, whatever `success` says: callers
+   * report a losing trade as success = false.
    *
    * @param reason - 'structural' for balance/allowance issues that don't count
    *   toward circuit breaker (these are config problems, not trade failures).
    *   Omit or pass undefined/'transient' for real execution failures.
    */
   recordTradeResult(success: boolean, pnl = 0, reason?: 'transient' | 'structural'): void {
+    if (success || pnl !== 0) {
+      this.tradePnLs.push({ timestamp: Date.now(), pnl })
+    }
     if (success) {
       this.consecutiveFailures = 0
-      this.tradePnLs.push({ timestamp: Date.now(), pnl })
     } else {
       // Structural failures (balance, allowance, min-size) are config problems —
       // don't count toward consecutive failure circuit breaker
       if (reason === 'structural') {
         console.warn('[RiskManager] Structural failure recorded (not counted toward circuit breaker)')
+        this.saveState()
         return
       }
       this.consecutiveFailures++
@@ -306,6 +395,7 @@ export class RiskManager {
         this.emergencyStop(`${this.consecutiveFailures} consecutive trade failures`)
       }
     }
+    this.saveState()
   }
 
   /**
@@ -369,6 +459,7 @@ export class RiskManager {
 
     this._emergencyStopped = true
     this._emergencyReason = reason
+    this.saveState()
 
     activityLogger.logWarning(`EMERGENCY STOP: ${reason}`)
     activityLogger.logSystem('All strategies halted by RiskManager')
@@ -397,6 +488,9 @@ export class RiskManager {
     this._emergencyStopped = false
     this._emergencyReason = ''
     this.consecutiveFailures = 0
+    // Measure drawdown from here on; the saved peak would trip the stop again at once
+    this.peakBalance = 0
+    this.saveState()
     activityLogger.logSystem('Emergency stop reset by user')
   }
 

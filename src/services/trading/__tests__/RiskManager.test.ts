@@ -40,6 +40,18 @@ vi.mock('../ActivityLogger', () => ({
   },
 }))
 
+// In-memory stand-in for the saved risk state
+const { riskStore } = vi.hoisted(() => ({ riskStore: { saved: null as unknown, fail: false } }))
+vi.mock('@/services/storage/IndexedDBService', () => ({
+  indexedDBService: {
+    storeRiskState: vi.fn(async (s: unknown) => { riskStore.saved = structuredClone(s) }),
+    loadRiskState: vi.fn(async () => {
+      if (riskStore.fail) throw new Error('read failed')
+      return riskStore.saved
+    }),
+  },
+}))
+
 // Mock strategies module (for emergencyStop dynamic import)
 vi.mock('@/services/strategies', () => ({
   strategyManager: {
@@ -52,6 +64,8 @@ describe('RiskManager', () => {
 
   beforeEach(() => {
     // Fresh instance per test (not the singleton)
+    riskStore.saved = null
+    riskStore.fail = false
     rm = new RiskManager()
     // Reset wallet balances to defaults
     mockWalletState.balance = 100
@@ -384,5 +398,81 @@ describe('RiskManager', () => {
     const status = rm.getStatus()
     expect(status.config.dailyLossLimit).toBe(4)
     expect(status.config.weeklyLossLimit).toBe(20)
+  })
+
+  // ────────────────────────────────────────────
+  // Losses, saved limits and restarts
+  // ────────────────────────────────────────────
+
+  it('counts a losing trade reported as success = false', () => {
+    rm.recordTradeResult(false, -50)
+    expect(rm.getStatus().pnlLast24h).toBe(-50)
+    expect(rm.validateTrade(1).riskCode).toBe('DAILY_LOSS_EXCEEDED')
+  })
+
+  it('weekly limit sees losses older than 24 hours', () => {
+    vi.useFakeTimers()
+    try {
+      rm.setConfig({ dailyLossLimit: 10, weeklyLossLimit: 12 })
+      rm.recordTradeResult(true, -8)
+      expect(rm.validateTrade(1).allowed).toBe(true)
+      vi.advanceTimersByTime(25 * 60 * 60 * 1000)
+      rm.recordTradeResult(true, -8)
+      expect(rm.validateTrade(1).riskCode).toBe('WEEKLY_LOSS_EXCEEDED')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('applies limits that load after the instance was built', async () => {
+    mockSettingsState.dailyLossLimit = 1
+    try {
+      expect(rm.getStatus().config.dailyLossLimit).toBe(4)
+      await rm.initialize()
+      expect(rm.getStatus().config.dailyLossLimit).toBe(1)
+    } finally {
+      mockSettingsState.dailyLossLimit = 4
+    }
+  })
+
+  it('keeps the emergency stop and losses across a restart', async () => {
+    await rm.initialize()
+    rm.recordTradeResult(true, -3)
+    rm.recordTradeAttempt()
+    rm.emergencyStop('test stop')
+
+    const restarted = new RiskManager()
+    await restarted.initialize()
+    const status = restarted.getStatus()
+    expect(status.emergencyStopped).toBe(true)
+    expect(status.emergencyReason).toBe('test stop')
+    expect(status.pnlLast24h).toBe(-3)
+    expect(status.tradesLastHour).toBe(1)
+
+    restarted.resetEmergencyStop()
+    const again = new RiskManager()
+    await again.initialize()
+    expect(again.emergencyStopped).toBe(false)
+  })
+
+  it('refuses trades until the saved state has loaded', async () => {
+    const ready = rm.initialize()
+    expect(rm.validateTrade(1).riskCode).toBe('STATE_LOADING')
+    await ready
+    expect(rm.validateTrade(1).allowed).toBe(true)
+  })
+
+  it('stays stopped when the saved state cannot be read', async () => {
+    riskStore.fail = true
+    await rm.initialize()
+    expect(rm.validateTrade(1).riskCode).toBe('EMERGENCY_STOPPED')
+  })
+
+  it('a reset measures drawdown from the current balance', () => {
+    rm.validateTrade(1) // peak = 100
+    mockWalletState.balance = 60
+    expect(rm.validateTrade(1).riskCode).toBe('MAX_DRAWDOWN')
+    rm.resetEmergencyStop()
+    expect(rm.validateTrade(1).allowed).toBe(true)
   })
 })

@@ -10,8 +10,9 @@
  *
  * Reads migrate transparently: a plaintext blob left by an earlier version is
  * parsed as-is and re-written encrypted, so upgrading never loses settings.
- * If the keyring is unavailable, writes stay plaintext rather than dropping
- * the user's configuration — deviceKey warns once when that happens.
+ * If the keyring is unavailable, settings are still saved but `secretFields`
+ * are left out, so credentials last only until the page closes and are never
+ * written in the clear.
  *
  * Note this is async, so the store hydrates a tick after creation. Callers
  * that read credentials during startup must await hydration first (see
@@ -26,7 +27,7 @@ import {
   looksLikePlaintextJSON,
 } from './deviceKey'
 
-export function createEncryptedPersistStorage<T>(): PersistStorage<T> {
+export function createEncryptedPersistStorage<T>(secretFields: readonly string[] = []): PersistStorage<T> {
   return {
     getItem: async (name: string): Promise<StorageValue<T> | null> => {
       const raw = localStorage.getItem(name)
@@ -66,9 +67,15 @@ export function createEncryptedPersistStorage<T>(): PersistStorage<T> {
     },
 
     setItem: async (name: string, value: StorageValue<T>): Promise<void> => {
-      const json = JSON.stringify(value)
       const key = await getDeviceKey()
-      localStorage.setItem(name, key ? await encryptWithKey(key, json) : json)
+      if (key) {
+        localStorage.setItem(name, await encryptWithKey(key, JSON.stringify(value)))
+        return
+      }
+      const publicState = Object.fromEntries(
+        Object.entries(value.state as Record<string, unknown>).filter(([field]) => !secretFields.includes(field)),
+      )
+      localStorage.setItem(name, JSON.stringify({ ...value, state: publicState }))
     },
 
     removeItem: (name: string): void => {
