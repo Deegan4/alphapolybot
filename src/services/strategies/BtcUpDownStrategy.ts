@@ -352,7 +352,7 @@ export class BtcUpDownStrategy extends BaseStrategy {
         // Synthetic dry-run: fabricate a market from live price data so the full
         // pipeline (signal → gates → sizing → PLM) can be exercised between windows.
         const isDryRun = useSettingsStore.getState().dryRun
-        if (isDryRun && assets.length > 0) {
+        if (isDryRun && assets.length > 0 && this.btcConfig.syntheticDryRun !== false) {
           const syntheticAsset = assets[0] as 'BTC' | 'ETH' | 'SOL' | 'XRP'
           await this.runSyntheticDryRun(syntheticAsset)
           return
@@ -532,8 +532,8 @@ export class BtcUpDownStrategy extends BaseStrategy {
   private scheduleNextScan(): void {
     if (!this._enabled || this._status !== 'running') return
 
-    // Always scan every 1s for maximum speed
-    const intervalMs = 1_000
+    // Scan every 1s for maximum speed, unless configured slower (no live book feed)
+    const intervalMs = this.btcConfig.scanPauseMs ?? 1_000
     this.scanTimeout = window.setTimeout(async () => {
       await this.runScanCycle()
       this.scheduleNextScan()

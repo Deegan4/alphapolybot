@@ -113,20 +113,7 @@ const App: React.FC = () => {
         }).catch(() => {})
       }
 
-      // Connect RTDS for streaming crypto prices (no auth needed)
-      import('@/services/realtime').then(({ rtdsService }) => {
-        rtdsService.connect().then(connected => {
-          if (connected) {
-            rtdsService.subscribeCryptoPrices(['BTC', 'ETH', 'SOL'])
-            console.log('[App] RTDS connected — streaming crypto prices')
-          } else {
-            console.warn('[App] RTDS connection failed — using Binance/CoinGecko fallback')
-          }
-        })
-      }).catch(() => {})
-
-      // Connect Binance WS for reliable real-time crypto prices (all 3 assets)
-      // RTDS only reliably streams BTC; Binance covers ETH + SOL at ~1s resolution
+      // Connect Binance WS: main real-time crypto prices, ~1s resolution
       import('@/services/realtime/BinanceWSService').then(({ binanceWSService }) => {
         binanceWSService.connect().then(connected => {
           if (connected) {
@@ -136,6 +123,12 @@ const App: React.FC = () => {
           }
         })
       }).catch(() => {})
+
+      // Coinbase's public price stream (no key): backup for when Binance is silent.
+      // Reconnects by itself.
+      import('@/services/realtime/CoinbaseWSService')
+        .then(({ coinbaseWSService }) => coinbaseWSService.connect())
+        .catch(() => {})
 
       // Start periodic auto-pruning (every 6 hours)
       // Cleans IndexedDB stores, in-memory collections, and expired localStorage

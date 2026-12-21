@@ -7,8 +7,7 @@
  *
  * Free, no API key required, generous rate limits.
  *
- * This fills the gap where Polymarket's RTDS only reliably streams BTC.
- * ETH and SOL get real-time data from Binance instead.
+ * Main live price source; CoinbaseWSService is the backup.
  */
 
 export interface BinancePriceUpdate {

@@ -91,9 +91,9 @@
         https://data-api.polymarket.com \
         https://api.polymarket.us \
         https://gateway.polymarket.us \
-        wss://ws-live-data.polymarket.com \
         wss://api.polymarket.us \
         https://api.coinbase.com \
+        wss://advanced-trade-ws.coinbase.com \
         https://api.binance.com \
         https://api.binance.us \
         wss://stream.binance.com:9443 \

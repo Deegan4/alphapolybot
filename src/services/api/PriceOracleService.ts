@@ -1,7 +1,8 @@
 /**
  * PriceOracleService - Fetches real-time crypto prices
  *
- * Binance primary (no auth, high rate limits), CoinGecko fallback.
+ * Binance first (no auth, high rate limits), then Coinbase's live stream,
+ * then CoinGecko.
  * 5-second cache to avoid redundant API calls during scan loops.
  */
 
@@ -9,7 +10,7 @@ export interface AssetPrice {
   symbol: 'BTC' | 'ETH' | 'SOL' | 'XRP'
   priceUSD: number
   timestamp: number
-  source: 'binance' | 'coingecko' | 'rtds'
+  source: 'coinbase' | 'binance' | 'coingecko'
 }
 
 const CACHE_TTL_MS = 5_000
@@ -32,36 +33,28 @@ export class PriceOracleService {
   private cache = new Map<string, AssetPrice>()
 
   async getPrice(symbol: 'BTC' | 'ETH' | 'SOL' | 'XRP'): Promise<AssetPrice> {
-    // 1. Try RTDS cached price (streaming, <5s old = fresh)
-    try {
-      const { rtdsService } = await import('@/services/realtime/RTDSService')
-      const rtdsPrice = rtdsService.getCachedPrice(symbol)
-      if (rtdsPrice && Date.now() - rtdsPrice.timestamp < CACHE_TTL_MS) {
-        // Convert RTDSAssetPrice to AssetPrice shape
-        return {
-          symbol: rtdsPrice.symbol,
-          priceUSD: rtdsPrice.priceUSD,
-          timestamp: rtdsPrice.timestamp,
-          source: 'rtds',
-        }
-      }
-    } catch {
-      // RTDS not available — fall through to HTTP sources
-    }
-
-    // 2. Local cache (existing behavior)
+    // 1. Local cache
     const cached = this.cache.get(symbol)
     if (cached && Date.now() - cached.timestamp < CACHE_TTL_MS) {
       return cached
     }
 
-    // 3. Binance (HTTP fallback)
+    // 2. Binance
     try {
       const price = await this.fetchBinance(symbol)
       this.cache.set(symbol, price)
       return price
     } catch (err) {
-      console.warn(`[PriceOracle] Binance failed for ${symbol}, trying CoinGecko`, err)
+      console.warn(`[PriceOracle] Binance failed for ${symbol}, trying Coinbase`, err)
+    }
+
+    // 3. Coinbase stream (null when it is down or the coin is quiet)
+    try {
+      const { coinbaseWSService } = await import('@/services/realtime/CoinbaseWSService')
+      const live = coinbaseWSService.getCachedPrice(symbol)
+      if (live) return { symbol, priceUSD: live.priceUSD, timestamp: live.timestamp, source: 'coinbase' }
+    } catch {
+      // Feed not available: fall through
     }
 
     // 4. CoinGecko (last resort)

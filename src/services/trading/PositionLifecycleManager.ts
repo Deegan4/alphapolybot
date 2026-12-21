@@ -133,17 +133,19 @@ export class PositionLifecycleManager {
       for (const position of stored) {
         if (this.positions.has(position.marketSlug)) continue
 
+        // Validate first, so a market that resolved while the app was down
+        // still gets its result recorded
+        const state = await this.validateHydratedPosition(position)
+
         // Skip positions older than maxHoldMs (would have been auto-exited)
         const maxHold = position.maxHoldMs ?? 4 * 60 * 60 * 1000
-        if (maxHold > 0 && Date.now() - position.entryTime > maxHold) {
+        if (state === 'active' && maxHold > 0 && Date.now() - position.entryTime > maxHold) {
           indexedDBService.removePosition(position.marketSlug).catch(() => {})
           skipped++
           continue
         }
 
-        // Validate: check if the market is still active
-        const isValid = await this.validateHydratedPosition(position)
-        if (!isValid) {
+        if (state === 'resolved') {
           indexedDBService.removePosition(position.marketSlug).catch(() => {})
           activityLogger.logInfo(
             `Skipped resolved position: ${position.question.substring(0, 40)}...`,
@@ -196,9 +198,10 @@ export class PositionLifecycleManager {
 
   /**
    * Check if a hydrated position's market is still active.
-   * Returns true if the market is active (or if validation fails — err on safe side).
+   * 'active' also covers failed validation (err on the safe side); 'closed' means
+   * the exchange has not posted the result yet, so the sweep must settle it later.
    */
-  private async validateHydratedPosition(position: TrackedPosition): Promise<boolean> {
+  private async validateHydratedPosition(position: TrackedPosition): Promise<'active' | 'closed' | 'resolved'> {
     try {
       const { polymarketUSClient } = await import('@/services/api')
       const market = await polymarketUSClient.getMarketBySlug(position.marketSlug)
@@ -206,21 +209,23 @@ export class PositionLifecycleManager {
       if (!market) {
         // Market not found — keep position (user can manually close)
         console.warn(`[PLM] Market not found for ${position.marketSlug}, keeping position`)
-        return true
+        return 'active'
       }
 
       // Skip if market is closed or inactive — PM US auto-settles resolved markets
       if (market.closed || !market.active) {
-        console.log(`[PLM] Market ${position.marketSlug} is ${market.closed ? 'closed' : 'inactive'} — cleaning up`)
-        this.handleResolvedPosition(position, market.outcomePrices).catch(() => {})
-        return false
+        const prices = await this.settledPrices(position.marketSlug)
+        if (!prices) return 'closed'
+        console.log(`[PLM] Market ${position.marketSlug} resolved — cleaning up`)
+        await this.handleResolvedPosition(position, prices)
+        return 'resolved'
       }
 
-      return true
+      return 'active'
     } catch (err) {
       // Validation failed (API error, network) — keep position to be safe
       console.warn(`[PLM] Position validation failed for ${position.marketSlug}, keeping:`, err)
-      return true
+      return 'active'
     }
   }
 
@@ -900,7 +905,6 @@ export class PositionLifecycleManager {
 
     this.resolutionIntervalId = setInterval(() => {
       this.sweepResolvedPositions()
-      this.sweepStalePositions()
     }, 60_000)
   }
 
@@ -923,8 +927,12 @@ export class PositionLifecycleManager {
         const market = await polymarketUSClient.getMarketBySlug(position.marketSlug)
 
         if (market && (market.closed || !market.active)) {
-          console.log(`[PLM] Sweep: market ${position.marketSlug} resolved — cleaning up`)
-          await this.handleResolvedPosition(position, market.outcomePrices)
+          const prices = await this.settledPrices(position.marketSlug)
+          // Another sweep may have settled it while this one waited
+          if (prices && this.positions.get(position.marketSlug) === position) {
+            console.log(`[PLM] Sweep: market ${position.marketSlug} resolved — cleaning up`)
+            await this.handleResolvedPosition(position, prices)
+          }
         }
       } catch {
         // API error — skip this position, try again next sweep
@@ -936,41 +944,14 @@ export class PositionLifecycleManager {
   }
 
   /**
-   * Auto-abandon positions that have been stale for >30 minutes AND whose
-   * market has resolved/closed.
+   * Final [yesPrice, noPrice] from the exchange, or null until it posts them.
+   * A closed market's own prices come from its order book, which is empty by
+   * then, so using them would record every result as a total loss.
    */
-  private async sweepStalePositions(): Promise<void> {
-    if (this.positions.size === 0) return
-
-    const STALE_ABANDON_MS = 30 * 60 * 1000 // 30 minutes
-
-    for (const position of Array.from(this.positions.values())) {
-      if (this.sellInProgress.has(position.marketSlug)) continue
-
-      const priceData = realtimeService.getPrice(position.marketSlug)
-      const lastUpdate = priceData?.timestamp?.getTime() ?? 0
-      const staleDuration = Date.now() - lastUpdate
-
-      if (staleDuration < STALE_ABANDON_MS) continue
-
-      try {
-        const { polymarketUSClient } = await import('@/services/api')
-        const market = await polymarketUSClient.getMarketBySlug(position.marketSlug)
-
-        if (market && (market.closed || !market.active)) {
-          console.log(`[PLM] Auto-abandoning stale resolved position: ${position.question?.substring(0, 40)}...`)
-          const handled = await this.handleResolvedPosition(position, market.outcomePrices)
-          if (!handled) {
-            this.abandonPosition(position.marketSlug)
-          }
-        }
-        // If market still active but stale, leave it — WS may reconnect
-      } catch {
-        // API error — skip, try next sweep
-      }
-
-      await new Promise(r => setTimeout(r, 500))
-    }
+  private async settledPrices(slug: string): Promise<[number, number] | null> {
+    const { polymarketUSClient } = await import('@/services/api')
+    const yes = await polymarketUSClient.getSettlementPrice(slug)
+    return yes == null ? null : [yes, 1 - yes]
   }
 
   /**

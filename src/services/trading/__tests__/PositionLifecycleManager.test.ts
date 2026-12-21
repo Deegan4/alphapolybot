@@ -63,11 +63,15 @@ vi.mock('@/stores', () => ({
   },
 }))
 
+const mockGetMarketBySlug = vi.fn(async (..._args: unknown[]): Promise<unknown> => null)
+const mockGetSettlementPrice = vi.fn(async (..._args: unknown[]): Promise<number | null> => null)
+
 // Mock US client (PLM fetches positions/markets via dynamic import)
 vi.mock('@/services/api', () => ({
   polymarketUSClient: {
     getPositions: vi.fn().mockResolvedValue([]),
-    getMarketBySlug: vi.fn().mockResolvedValue(null),
+    getMarketBySlug: (...args: unknown[]) => mockGetMarketBySlug(...args),
+    getSettlementPrice: (...args: unknown[]) => mockGetSettlementPrice(...args),
   },
 }))
 
@@ -124,6 +128,47 @@ describe('PositionLifecycleManager', () => {
 
   afterEach(() => {
     plm.destroy()
+  })
+
+  describe('resolved markets', () => {
+    // What the exchange really returns once a window ends: closed, empty book
+    const closedMarket = { closed: true, active: true, outcomePrices: [0, 0] }
+    const sweep = () => (plm as unknown as { sweepResolvedPositions(): Promise<void> }).sweepResolvedPositions()
+
+    beforeEach(() => { mockGetMarketBySlug.mockResolvedValue(closedMarket) })
+    afterEach(() => {
+      mockGetMarketBySlug.mockResolvedValue(null)
+      mockGetSettlementPrice.mockResolvedValue(null)
+    })
+
+    it('waits for the exchange result instead of booking a total loss', async () => {
+      plm.trackPosition(makePosition())
+      await sweep()
+      expect(plm.count).toBe(1)
+      expect(mockRecordTradeResult).not.toHaveBeenCalled()
+    })
+
+    it('books a win from the settlement price', async () => {
+      mockGetSettlementPrice.mockResolvedValue(1)
+      plm.trackPosition(makePosition()) // 10 shares for $5
+      await sweep()
+      expect(plm.count).toBe(0)
+      expect(mockRecordTradeResult).toHaveBeenCalledWith(true, 5)
+    })
+
+    it('pays the NO side when YES settles at 0', async () => {
+      mockGetSettlementPrice.mockResolvedValue(0)
+      plm.trackPosition(makePosition({ outcome: 'no' }))
+      await sweep()
+      expect(mockRecordTradeResult).toHaveBeenCalledWith(true, 5)
+    })
+
+    it('books a result once when two sweeps overlap', async () => {
+      mockGetSettlementPrice.mockResolvedValue(0)
+      plm.trackPosition(makePosition())
+      await Promise.all([sweep(), sweep()])
+      expect(mockRecordTradeResult).toHaveBeenCalledTimes(1)
+    })
   })
 
   describe('initialize', () => {

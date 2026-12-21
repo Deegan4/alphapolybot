@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, useCallback } from 'react'
-import { rtdsService, type RTDSAssetPrice } from '@/services/realtime/RTDSService'
 import { binanceWSService, type BinancePriceUpdate } from '@/services/realtime/BinanceWSService'
+import { coinbaseWSService, type CoinbasePriceUpdate } from '@/services/realtime/CoinbaseWSService'
 import { priceOracleService } from '@/services/api/PriceOracleService'
 
 export interface CryptoAssetState {
@@ -13,7 +13,7 @@ type AssetKey = 'BTC' | 'ETH' | 'SOL' | 'XRP'
 const ASSETS: AssetKey[] = ['BTC', 'ETH', 'SOL', 'XRP']
 const MAX_SPARKLINE = 60
 
-/** If neither WS has delivered in this window, fall back to HTTP polling */
+/** Silence before the next source takes over (Binance → Coinbase → HTTP polling) */
 const STALE_THRESHOLD_MS = 15_000
 const POLL_INTERVAL_MS = 10_000
 
@@ -24,8 +24,8 @@ const emptyState: CryptoAssetState = { price: 0, priceChange: 0, sparklineHistor
  *
  * Data sources (priority order):
  *   1. Binance WebSocket (miniTicker ~1s for BTC/ETH/SOL) — primary
- *   2. RTDS WebSocket (Polymarket, mainly BTC) — supplements when available
- *   3. HTTP polling via PriceOracleService (Binance REST → CoinGecko) — fallback
+ *   2. Coinbase WebSocket (public ticker) — takes over while Binance is silent
+ *   3. HTTP polling via PriceOracleService (Binance REST → Coinbase → CoinGecko) — fallback
  *
  * Both WS sources feed through the same ingestPrice() so sparkline buffers
  * and session % change are computed identically regardless of source.
@@ -41,6 +41,7 @@ export function useCryptoPrices(): Record<AssetKey, CryptoAssetState> {
   const sessionStartPrices = useRef<Map<AssetKey, number>>(new Map())
   const sparklineBuffers = useRef<Map<AssetKey, number[]>>(new Map())
   const lastUpdateTimes = useRef<Map<AssetKey, number>>(new Map())
+  const lastBinanceTimes = useRef<Map<AssetKey, number>>(new Map())
 
   // Shared price ingestion — all sources funnel through here
   const ingestPrice = useCallback((asset: AssetKey, priceUSD: number) => {
@@ -75,23 +76,23 @@ export function useCryptoPrices(): Record<AssetKey, CryptoAssetState> {
 
     const unsub = binanceWSService.onPriceUpdate((p: BinancePriceUpdate) => {
       if (!ASSETS.includes(p.symbol)) return
+      lastBinanceTimes.current.set(p.symbol, Date.now())
       ingestPrice(p.symbol, p.priceUSD)
     })
     return unsub
   }, [ingestPrice])
 
-  // ── Source 2: RTDS WebSocket (supplements, mainly BTC) ──────────────
+  // ── Source 2: Coinbase WebSocket (backup, per coin) ─────────────────
+  // Used only while Binance is silent for that coin: Coinbase quotes USD and
+  // Binance USDT, so mixing them would draw price moves that never happened.
   useEffect(() => {
-    // Seed from RTDS cache on mount
-    for (const asset of ASSETS) {
-      const cached = rtdsService.getCachedPrice(asset)
-      if (cached) ingestPrice(asset, cached.priceUSD)
-    }
+    coinbaseWSService.connect()
+    const mountedAt = Date.now()
 
-    const unsub = rtdsService.onPriceUpdate((p: RTDSAssetPrice) => {
-      const asset = p.symbol as AssetKey
-      if (!ASSETS.includes(asset)) return
-      ingestPrice(asset, p.priceUSD)
+    const unsub = coinbaseWSService.onPriceUpdate((p: CoinbasePriceUpdate) => {
+      const lastBinance = lastBinanceTimes.current.get(p.symbol) ?? mountedAt
+      if (Date.now() - lastBinance < STALE_THRESHOLD_MS) return
+      ingestPrice(p.symbol, p.priceUSD)
     })
     return unsub
   }, [ingestPrice])

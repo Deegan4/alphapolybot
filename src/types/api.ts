@@ -408,6 +408,10 @@ export interface BtcUpDownConfig {
   maxHoldMs: number            // Force exit before resolution (default 840000 = 14min) — auto-scaled for 5m
   // LLM confirmation
   useLLMConfirmation: boolean  // Use LLM to verify signals on hourly+ windows (default false)
+  /** Dry run only: invent a market when none is live, to exercise the pipeline (default on; the hosted runner turns it off) */
+  syntheticDryRun?: boolean
+  /** Pause between scans in ms (default 1000). Without the live book feed every scan reads books over REST, so scan slower */
+  scanPauseMs?: number
 }
 
 export interface MicroMomentumConfig {
@@ -680,30 +684,6 @@ export interface USPositionUpdate {
   cost: number
   realized: number
   cashValue?: number
-}
-
-// ==========================================
-// RTDS (Real-Time Data Socket) TYPES
-// ==========================================
-
-export interface RTDSSubscription {
-  topic: string
-  type: string
-  filters?: string
-}
-
-export interface RTDSMessage<T = unknown> {
-  topic: string
-  type: string
-  timestamp: number
-  payload: T
-}
-
-export interface RTDSCryptoPricePayload {
-  symbol: string
-  price: number
-  change24h?: number
-  volume24h?: number
 }
 
 // ==========================================
