@@ -426,8 +426,8 @@ const SpotPortfolioView: React.FC = () => {
  * Spot Position Card Component
  */
 const SpotPositionCard: React.FC<{ position: SpotPosition }> = ({ position }) => {
-  const pnlUsd = position.currentPrice * position.quantity - position.costBasis
-  const pnlPercent = (pnlUsd / position.costBasis) * 100
+  const pnlUsd = position.unrealizedPnl
+  const pnlPercent = position.unrealizedPnlPercent * 100
   const isProfit = pnlUsd >= 0
   const holdTimeMs = Date.now() - position.entryTime
   const holdTimeStr = formatHoldTime(holdTimeMs)

@@ -1,7 +1,7 @@
 name: Daily backtest
 
 # Replays the Crypto Up/Down signal on the last 24 hours of finished windows
-# using only free public data (Polymarket US + Binance.US). No credentials, no
+# using only free public data (Polymarket US + Coinbase + Binance.US). No credentials, no
 # orders. The report appears in the run's summary and as a downloadable file,
 # so there is a daily record of whether the signal would have made money.
 # A failure here means the public APIs changed or rate-limited this runner,
@@ -47,7 +47,7 @@ jobs:
           ASSETS: ${{ inputs.assets || 'BTC,ETH,SOL' }}
           HOURS: ${{ inputs.hours || '24' }}
         run: |
-          npm run -s backtest -- --asset "$ASSETS" --hours "$HOURS" --out backtest.json | tee backtest.txt
+          npm run -s backtest -- --asset "$ASSETS" --hours "$HOURS" --compare --out backtest.json | tee backtest.txt
           {
             echo '```'
             cat backtest.txt

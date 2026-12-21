@@ -1,7 +1,8 @@
 /**
  * PriceOracleService - Fetches real-time crypto prices
  *
- * Binance primary (no auth, high rate limits), CoinGecko fallback.
+ * Coinbase stream first (USD, closest to the index Crypto Up/Down settles on),
+ * then the RTDS stream, then Binance over HTTP, then CoinGecko.
  * 5-second cache to avoid redundant API calls during scan loops.
  */
 
@@ -9,7 +10,7 @@ export interface AssetPrice {
   symbol: 'BTC' | 'ETH' | 'SOL' | 'XRP'
   priceUSD: number
   timestamp: number
-  source: 'binance' | 'coingecko' | 'rtds'
+  source: 'coinbase' | 'binance' | 'coingecko' | 'rtds'
 }
 
 const CACHE_TTL_MS = 5_000
@@ -32,6 +33,15 @@ export class PriceOracleService {
   private cache = new Map<string, AssetPrice>()
 
   async getPrice(symbol: 'BTC' | 'ETH' | 'SOL' | 'XRP'): Promise<AssetPrice> {
+    // 0. Coinbase stream (null when it is down or the coin is quiet)
+    try {
+      const { coinbaseWSService } = await import('@/services/realtime/CoinbaseWSService')
+      const live = coinbaseWSService.getCachedPrice(symbol)
+      if (live) return { symbol, priceUSD: live.priceUSD, timestamp: live.timestamp, source: 'coinbase' }
+    } catch {
+      // Feed not available: fall through
+    }
+
     // 1. Try RTDS cached price (streaming, <5s old = fresh)
     try {
       const { rtdsService } = await import('@/services/realtime/RTDSService')

@@ -62,20 +62,29 @@ vi.mock('@/services/realtime/BinanceWSService', () => ({
 
 // Mock CoinbaseClient
 const mockPlaceMarketOrder = vi.fn()
-const mockGetOrder = vi.fn()
 const mockGetCandles = vi.fn().mockResolvedValue([])
 const mockHasCredentials = vi.fn().mockReturnValue(false)
+const mockWaitForOrder = vi.fn()
+const mockFindOrder = vi.fn()
+const mockPreview = vi.fn()
+const mockGetBalance = vi.fn()
+const mockGetFeeRates = vi.fn()
 
 vi.mock('@/services/api/CoinbaseClient', () => ({
   coinbaseClient: {
     placeMarketOrder: (...args: unknown[]) => mockPlaceMarketOrder(...args),
-    getOrder: (...args: unknown[]) => mockGetOrder(...args),
+    waitForOrder: (...args: unknown[]) => mockWaitForOrder(...args),
+    findOrder: (...args: unknown[]) => mockFindOrder(...args),
+    previewMarketOrder: (...args: unknown[]) => mockPreview(...args),
+    getBalance: (...args: unknown[]) => mockGetBalance(...args),
+    getFeeRates: () => mockGetFeeRates(),
     getCandles: (...args: unknown[]) => mockGetCandles(...args),
     hasCredentials: () => mockHasCredentials(),
     setCredentials: vi.fn(),
   },
   CoinbaseClient: {
     productId: (symbol: string) => `${symbol}-USD`,
+    isOrderFinal: (order: { success: boolean; status?: string }) => order.success && ['FILLED', 'CANCELLED', 'FAILED'].includes(order.status ?? ''),
   },
 }))
 
@@ -87,6 +96,7 @@ vi.mock('@/services/trading/RiskManager', () => ({
   riskManager: {
     validateTrade: (...args: unknown[]) => mockValidateTrade(...args),
     recordTradeResult: (...args: unknown[]) => mockRecordTradeResult(...args),
+    recordTradeAttempt: vi.fn(),
   },
 }))
 
@@ -133,6 +143,8 @@ describe('MeanReversionStrategy', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     vi.useFakeTimers()
+    localStorage.clear()
+    mockHasCredentials.mockReturnValue(false)
     // Reset ALL mutable settings to defaults before each test
     mockSettingsState.dryRun = true
     mockSettingsState.mrEnableBtc = true
@@ -471,8 +483,8 @@ describe('MeanReversionStrategy', () => {
 
       const positions = getPositions(strategy)
       expect(positions[0].currentPrice).toBe(105)
-      expect(positions[0].unrealizedPnl).toBeCloseTo(0.5, 4) // (105-100)*0.1
-      expect(positions[0].unrealizedPnlPercent).toBeCloseTo(0.05, 4) // 5%
+      expect(positions[0].unrealizedPnl).toBeCloseTo(0.4055, 4) // (105-100)*0.1 minus the 0.9% sell fee
+      expect(positions[0].unrealizedPnlPercent).toBeCloseTo(0.04055, 4)
     })
   })
 
@@ -690,6 +702,237 @@ describe('MeanReversionStrategy', () => {
       expect(stats.totalTrades).toBe(1)
       expect(stats.totalPnl).toBeGreaterThan(0) // profitable sell
       expect(stats.winningTrades).toBe(1)
+    })
+  })
+
+  // ------------------------------------------
+  // Fees
+  // ------------------------------------------
+
+  const DIP = [100, 100, 100, 100, 100, 100, 100, 100, 100, 60] // Z = -3.0 → buy at 60
+  const REVERTED = [90, 110, 90, 110, 90, 110, 90, 110, 90, 106] // Z = +0.6 → sell at 106
+
+  async function analyze(s: MeanReversionStrategy, prices: number[]): Promise<void> {
+    feedPrices(s, 'BTC', prices)
+    // @ts-expect-error calling private
+    await s.analyzeSymbol('BTC')
+  }
+
+  async function scan(s: MeanReversionStrategy, prices: number[]): Promise<void> {
+    feedPrices(s, 'BTC', prices)
+    // @ts-expect-error calling private
+    await s.runScanCycle()
+  }
+
+  describe('fees', () => {
+    it('loses both fees on a round trip at the same price', async () => {
+      await strategy.enable()
+      await analyze(strategy, DIP)
+      const [pos] = getPositions(strategy)
+      expect(pos.quantity * pos.entryPrice).toBeCloseTo(10 / 1.009, 6) // $10 includes the buy fee
+
+      // @ts-expect-error calling private
+      await strategy.handleSellSignal('BTC', { action: 'sell', currentPrice: 60 } as MeanRevSignal)
+      expect(strategy.getStats().totalPnl).toBeCloseTo((10 / 1.009) * 0.991 - 10, 6)
+    })
+
+    it('skips a dip too small to pay the fees', async () => {
+      await strategy.enable()
+      const small = DIP.map(p => (p === 60 ? 99 : p)) // same Z-score, but only ~1% to gain
+      await analyze(strategy, small)
+      expect(strategy.getLastSignal('BTC')!.action).toBe('buy')
+      expect(getPositions(strategy)).toHaveLength(0)
+    })
+
+    it("uses the account's own rate once Coinbase gives it", async () => {
+      mockHasCredentials.mockReturnValue(true)
+      mockGetFeeRates.mockResolvedValue({ taker: 0.001, maker: 0 })
+      await strategy.enable()
+      await analyze(strategy, DIP.map(p => (p === 60 ? 99 : p)))
+      expect(getPositions(strategy)).toHaveLength(1)
+    })
+  })
+
+  // ------------------------------------------
+  // Live execution
+  // ------------------------------------------
+
+  describe('live execution', () => {
+    const filledBuy = { success: true, orderId: 'b1', status: 'FILLED', filledSize: 0.1, filledValue: 9.91, avgPrice: 99.1, totalFees: 0.09 }
+    const filledSell = { success: true, orderId: 's1', status: 'FILLED', filledSize: 0.1, filledValue: 11, avgPrice: 110, totalFees: 0.1 }
+    const livePosition: SpotPosition = {
+      symbol: 'BTC', side: 'LONG', entryPrice: 99.1, quantity: 0.1, costBasis: 10, entryTime: 0,
+      dryRun: false, currentPrice: 99.1, unrealizedPnl: 0, unrealizedPnlPercent: 0,
+    }
+
+    beforeEach(async () => {
+      mockSettingsState.dryRun = false
+      mockHasCredentials.mockReturnValue(true)
+      mockGetFeeRates.mockResolvedValue({ taker: 0.009, maker: 0.005 })
+      mockGetBalance.mockResolvedValue(100)
+      mockPreview.mockResolvedValue({ ok: true, total: 10, commission: 0.09 })
+      mockPlaceMarketOrder.mockReset()
+      mockWaitForOrder.mockReset()
+      mockFindOrder.mockReset()
+      await strategy.enable()
+    })
+
+    it('opens the position from the confirmed fill, fee included', async () => {
+      mockPlaceMarketOrder.mockResolvedValue({ success: true, orderId: 'b1' })
+      mockWaitForOrder.mockResolvedValue(filledBuy)
+      await analyze(strategy, DIP)
+
+      expect(mockValidateTrade).toHaveBeenCalledWith(10, 'BTC-USD', 'Crypto Spot', 100)
+      expect(mockPlaceMarketOrder).toHaveBeenCalledWith('BTC-USD', 'BUY', 10, expect.any(String))
+      expect(getPositions(strategy)[0]).toMatchObject({ entryPrice: 99.1, quantity: 0.1, costBasis: 10, dryRun: false })
+    })
+
+    it('reports profit after both fees', async () => {
+      setPosition(strategy, { ...livePosition })
+      mockPlaceMarketOrder.mockResolvedValue({ success: true, orderId: 's1' })
+      mockWaitForOrder.mockResolvedValue(filledSell)
+      await analyze(strategy, REVERTED)
+
+      expect(getPositions(strategy)).toHaveLength(0)
+      expect(strategy.getStats().totalPnl).toBeCloseTo(0.9, 6) // 11 - 0.10 - 10
+      expect(mockRecordTradeResult).toHaveBeenCalledWith(true, expect.closeTo(0.9, 6))
+    })
+
+    it('keeps the unsold part after a partial fill', async () => {
+      setPosition(strategy, { ...livePosition })
+      mockPlaceMarketOrder.mockResolvedValue({ success: true, orderId: 's1' })
+      mockWaitForOrder.mockResolvedValue({ ...filledSell, status: 'CANCELLED', filledSize: 0.04, filledValue: 4.4, totalFees: 0.04 })
+      await analyze(strategy, REVERTED)
+
+      const [rest] = getPositions(strategy)
+      expect(rest.quantity).toBeCloseTo(0.06, 8)
+      expect(rest.costBasis).toBeCloseTo(6, 8)
+      expect(strategy.getStats().totalPnl).toBeCloseTo(0.36, 6) // 4.40 - 0.04 - 4
+    })
+
+    it('does not send a buy that Coinbase would refuse', async () => {
+      mockPreview.mockResolvedValue({ ok: false, error: 'PREVIEW_INSUFFICIENT_FUND' })
+      await analyze(strategy, DIP)
+      expect(mockPlaceMarketOrder).not.toHaveBeenCalled()
+    })
+
+    it('does not buy when the balance or the risk check fails', async () => {
+      mockGetBalance.mockResolvedValueOnce(null)
+      await analyze(strategy, DIP)
+      mockValidateTrade.mockRejectedValueOnce(new Error('boom'))
+      await analyze(strategy, DIP)
+      expect(mockPlaceMarketOrder).not.toHaveBeenCalled()
+    })
+
+    it('looks up an uncertain order instead of sending it again', async () => {
+      mockPlaceMarketOrder.mockResolvedValue({ success: false, uncertain: true, error: 'Failed to fetch' })
+      mockFindOrder.mockResolvedValueOnce({ success: false, error: 'HTTP 503' })
+      await scan(strategy, DIP)
+      expect(getPositions(strategy)).toHaveLength(0)
+
+      vi.setSystemTime(Date.now() + 61_000) // past the cooldown
+      mockFindOrder.mockResolvedValue({ ...filledBuy, filledValue: 6, avgPrice: 60 })
+      await scan(strategy, DIP)
+      expect(mockPlaceMarketOrder).toHaveBeenCalledTimes(1)
+      expect(mockFindOrder).toHaveBeenLastCalledWith('BTC-USD', mockPlaceMarketOrder.mock.calls[0][3], expect.any(Number))
+      expect(getPositions(strategy)).toHaveLength(1)
+    })
+
+    it('gives up on an order that never reached Coinbase', async () => {
+      mockPlaceMarketOrder.mockResolvedValue({ success: false, uncertain: true, error: 'Failed to fetch' })
+      mockFindOrder.mockResolvedValue(null)
+      await scan(strategy, DIP)
+      // @ts-expect-error accessing private
+      expect(strategy.pendingOrders.size).toBe(1)
+
+      vi.setSystemTime(Date.now() + 121_000)
+      await scan(strategy, REVERTED)
+      // @ts-expect-error accessing private
+      expect(strategy.pendingOrders.size).toBe(0)
+      expect(getPositions(strategy)).toHaveLength(0)
+    })
+
+    it('does not start a second scan while an order is still filling', async () => {
+      let fill!: (order: unknown) => void
+      mockPlaceMarketOrder.mockResolvedValue({ success: true, orderId: 'b1' })
+      mockWaitForOrder.mockReturnValue(new Promise(resolve => { fill = resolve }))
+      const first = scan(strategy, DIP)
+      await vi.waitFor(() => expect(mockWaitForOrder).toHaveBeenCalled())
+      await scan(strategy, DIP)
+      fill(filledBuy)
+      await first
+      expect(mockPlaceMarketOrder).toHaveBeenCalledTimes(1)
+    })
+
+    it('never sells a simulated position for real', async () => {
+      setPosition(strategy, { ...livePosition, dryRun: true })
+      await analyze(strategy, REVERTED)
+      expect(mockPlaceMarketOrder).not.toHaveBeenCalled()
+      expect(getPositions(strategy)).toHaveLength(0) // closed on paper
+    })
+
+    it('leaves a real position alone while Dry Run is on', async () => {
+      mockSettingsState.dryRun = true
+      setPosition(strategy, { ...livePosition })
+      await analyze(strategy, REVERTED)
+      expect(mockPlaceMarketOrder).not.toHaveBeenCalled()
+      expect(getPositions(strategy)).toHaveLength(1)
+    })
+
+    it('does not buy when the position could not be saved', async () => {
+      const setItem = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => { throw new Error('quota') })
+      await analyze(strategy, DIP)
+      setItem.mockRestore()
+      expect(mockPlaceMarketOrder).not.toHaveBeenCalled()
+    })
+  })
+
+  // ------------------------------------------
+  // Reload
+  // ------------------------------------------
+
+  describe('page reload', () => {
+    it('keeps open positions and still sells them, even with the asset switched off', async () => {
+      await strategy.enable()
+      await analyze(strategy, DIP)
+      const before = getPositions(strategy)
+
+      const reloaded = createStrategy({ enableBtc: false })
+      expect(getPositions(reloaded)).toEqual(before)
+      await reloaded.enable()
+      await scan(reloaded, REVERTED)
+      expect(getPositions(reloaded)).toHaveLength(0)
+      expect(getPositions(createStrategy())).toHaveLength(0) // the sale is saved too
+    })
+
+    it('finishes an order that was in flight', async () => {
+      mockSettingsState.dryRun = false
+      mockHasCredentials.mockReturnValue(true)
+      mockGetFeeRates.mockResolvedValue({ taker: 0.009, maker: 0.005 })
+      mockGetBalance.mockResolvedValue(100)
+      mockPreview.mockResolvedValue({ ok: true })
+      await strategy.enable()
+      let savedAtSend: string | null = null
+      mockPlaceMarketOrder.mockReset().mockImplementation(async () => {
+        savedAtSend = localStorage.getItem('alphapolybot-spot-positions')
+        return { success: false, error: 'refused' }
+      })
+      await analyze(strategy, DIP)
+      expect(savedAtSend).toContain(mockPlaceMarketOrder.mock.calls[0][3]) // saved before it was sent
+
+      // The page closes at that moment and comes back
+      localStorage.setItem('alphapolybot-spot-positions', savedAtSend!)
+      const reloaded = createStrategy()
+      mockFindOrder.mockReset().mockResolvedValue({ success: true, orderId: 'b1', status: 'FILLED', filledSize: 0.1, filledValue: 9.91, totalFees: 0.09 })
+      await reloaded.enable()
+      expect(mockFindOrder).toHaveBeenCalledWith('BTC-USD', mockPlaceMarketOrder.mock.calls[0][3], expect.any(Number))
+      expect(getPositions(reloaded)[0]).toMatchObject({ quantity: 0.1, costBasis: 10 })
+    })
+
+    it('starts empty when the saved data is damaged', () => {
+      vi.spyOn(console, 'error').mockImplementationOnce(() => {})
+      localStorage.setItem('alphapolybot-spot-positions', '{oops')
+      expect(getPositions(createStrategy())).toEqual([])
     })
   })
 

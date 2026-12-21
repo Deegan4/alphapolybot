@@ -1,15 +1,18 @@
 /**
  * CoinbaseClient — Coinbase Advanced Trade REST API wrapper
  *
- * Handles HMAC-SHA256 signing, spot order placement, balance queries,
- * and historical candle data for the Mean Reversion strategy.
+ * Spot orders, balances, fees and market data for the Mean Reversion strategy.
  *
- * Auth: Legacy API key + secret with CB-ACCESS-* headers.
+ * Auth: CDP API key, one signed JWT per request (see coinbaseAuth.ts).
  * Base URL: /api/coinbase (proxied via vite.config.ts / netlify.toml)
  * Product IDs: BTC-USD, ETH-USD, SOL-USD
  */
 
-import type { CoinbaseOrderResult, CoinbaseAccountBalance, CoinbaseCandle } from '@/types'
+import { buildCoinbaseJwt, loadCoinbaseSigner, CoinbaseKeyError, type CoinbaseSigner } from './coinbaseAuth'
+import type {
+  CoinbaseOrderResult, CoinbaseOrderPreview, CoinbaseCandle,
+  CoinbaseFeeRates, CoinbaseProduct, CoinbaseConnectionCheck,
+} from '@/types'
 
 // ─── Constants ──────────────────────────────────────────────
 
@@ -31,47 +34,47 @@ export const CANDLE_GRANULARITY = {
   ONE_DAY: 'ONE_DAY',
 } as const
 
-// ─── HMAC Utilities ─────────────────────────────────────────
+/** Fee tier and product rules change rarely; an hour old is fine */
+const CACHE_MS = 60 * 60 * 1000
 
-/** Decode base64 string to ArrayBuffer */
-function base64ToArrayBuffer(b64: string): ArrayBuffer {
-  const binary = atob(b64)
-  const bytes = new Uint8Array(binary.length)
-  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
-  return bytes.buffer
+/** An order in one of these states will not change any more */
+const FINAL_STATUSES = new Set(['FILLED', 'CANCELLED', 'EXPIRED', 'FAILED'])
+
+/** A request that hangs would also hold up the stop loss */
+const REQUEST_TIMEOUT_MS = 15_000
+
+const FILL_POLL_MS = 500
+const FILL_POLL_ATTEMPTS = 10
+
+// ─── Helpers ────────────────────────────────────────────────
+
+const num = (value: unknown): number => parseFloat(String(value ?? '')) || 0
+
+/** Round down to a multiple of Coinbase's increment, as a plain decimal string */
+export function floorToIncrement(value: number, increment: string): string {
+  const step = parseFloat(increment)
+  if (!(step > 0)) return value.toString()
+  const decimals = step >= 1 ? 0 : (increment.split('.')[1] ?? '').replace(/0+$/, '').length
+  // The small nudge keeps 0.3 / 0.1 = 2.999… from losing a step
+  return (Math.floor(value / step + 1e-6) * step).toFixed(decimals)
 }
 
-/** Encode ArrayBuffer to base64 string */
-function arrayBufferToBase64(buf: ArrayBuffer): string {
-  const bytes = new Uint8Array(buf)
-  let binary = ''
-  for (let i = 0; i < bytes.byteLength; i++) binary += String.fromCharCode(bytes[i])
-  return btoa(binary)
-}
+const isFinal = (order: CoinbaseOrderResult): boolean => FINAL_STATUSES.has(order.status ?? '')
 
-/**
- * Build Coinbase HMAC-SHA256 signature.
- * Prehash: timestamp + method + requestPath + body
- * Secret: base64-decoded before use as HMAC key
- * Output: base64-encoded signature
- */
-async function buildCoinbaseSignature(
-  secret: string,
-  timestamp: string,
-  method: string,
-  requestPath: string,
-  body: string = '',
-): Promise<string> {
-  const message = timestamp + method.toUpperCase() + requestPath + body
-
-  const keyData = base64ToArrayBuffer(secret)
-  const cryptoKey = await globalThis.crypto.subtle.importKey(
-    'raw', keyData, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'],
-  )
-  const msgBuf = new TextEncoder().encode(message)
-  const sigBuf = await globalThis.crypto.subtle.sign('HMAC', cryptoKey, msgBuf)
-
-  return arrayBufferToBase64(sigBuf)
+function toOrderResult(order: Record<string, string>): CoinbaseOrderResult {
+  return {
+    success: true,
+    orderId: order.order_id,
+    clientOrderId: order.client_order_id,
+    productId: order.product_id,
+    side: order.side as 'BUY' | 'SELL',
+    filledSize: num(order.filled_size),
+    filledValue: num(order.filled_value),
+    avgPrice: num(order.average_filled_price),
+    totalFees: num(order.total_fees),
+    status: order.status,
+    error: order.reject_message || undefined,
+  }
 }
 
 // ─── Client ─────────────────────────────────────────────────
@@ -79,12 +82,17 @@ async function buildCoinbaseSignature(
 export class CoinbaseClient {
   private apiKey = ''
   private secret = ''
+  private signer: Promise<CoinbaseSigner> | null = null
+  private fees: { rates: CoinbaseFeeRates; at: number } | null = null
+  private products = new Map<string, { product: CoinbaseProduct; at: number }>()
 
   // ─── Configuration ────────────────────────────────────────
 
   setCredentials(apiKey: string, secret: string): void {
     this.apiKey = apiKey.trim()
     this.secret = secret.trim()
+    this.signer = null
+    this.fees = null
     if (this.apiKey && this.secret) {
       console.log('[CoinbaseClient] Credentials set')
     }
@@ -96,142 +104,217 @@ export class CoinbaseClient {
 
   // ─── Account ──────────────────────────────────────────────
 
-  /** List all accounts with balances */
-  async getAccounts(): Promise<CoinbaseAccountBalance[]> {
-    const resp = await this.signedRequest('GET', `${BROKERAGE}/accounts`, undefined, { limit: '250' })
-    if (!resp.ok) {
-      const err = await resp.text()
-      console.error('[CoinbaseClient] getAccounts failed:', err)
-      return []
+  /** Spendable balance in one currency, or null when Coinbase could not be asked */
+  async getBalance(currency: string): Promise<number | null> {
+    try {
+      const resp = await this.signedRequest('GET', `${BROKERAGE}/accounts`, undefined, { limit: '250' })
+      if (!resp.ok) return null
+      const { accounts } = await resp.json() as { accounts?: Array<{ currency: string; available_balance?: { value: string } }> }
+      return (accounts ?? [])
+        .filter(a => a.currency === currency)
+        .reduce((sum, a) => sum + num(a.available_balance?.value), 0)
+    } catch {
+      return null
     }
-    const data = await resp.json()
-    return (data.accounts || []).map((a: Record<string, unknown>) => ({
-      currency: (a.currency as string) || '',
-      available: parseFloat((a.available_balance as Record<string, string>)?.value || '0'),
-      hold: parseFloat((a.hold as Record<string, string>)?.value || '0'),
-      total: parseFloat((a.available_balance as Record<string, string>)?.value || '0') +
-             parseFloat((a.hold as Record<string, string>)?.value || '0'),
-    }))
   }
 
-  /** Get available balance for a specific currency */
-  async getBalance(currency: string): Promise<number> {
-    const accounts = await this.getAccounts()
-    const acct = accounts.find(a => a.currency === currency)
-    return acct?.available ?? 0
+  /** This account's own fee rates (0.009 = 0.9%), or null when they can't be read */
+  async getFeeRates(): Promise<CoinbaseFeeRates | null> {
+    if (this.fees && Date.now() - this.fees.at < CACHE_MS) return this.fees.rates
+    if (!this.hasCredentials()) return null
+    try {
+      const resp = await this.signedRequest('GET', `${BROKERAGE}/transaction_summary`, undefined, { product_type: 'SPOT' })
+      if (!resp.ok) return null
+      const { fee_tier: tier } = await resp.json()
+      const taker = parseFloat(tier?.taker_fee_rate)
+      const maker = parseFloat(tier?.maker_fee_rate)
+      if (!Number.isFinite(taker) || !Number.isFinite(maker)) return null
+      this.fees = { rates: { taker, maker }, at: Date.now() }
+      return this.fees.rates
+    } catch {
+      return null
+    }
+  }
+
+  /** Check the saved key without placing anything: does it work, and what may it do? */
+  async checkConnection(): Promise<CoinbaseConnectionCheck> {
+    if (!this.hasCredentials()) return { ok: false, message: 'Enter and save a Coinbase API key first.', warnings: [] }
+    try {
+      const resp = await this.signedRequest('GET', `${BROKERAGE}/key_permissions`)
+      if (resp.status === 401) {
+        return { ok: false, message: 'Coinbase refused this key. Check the key name, the secret and any IP allowlist on the key.', warnings: [] }
+      }
+      if (!resp.ok) return { ok: false, message: `Coinbase answered with an error (HTTP ${resp.status}).`, warnings: [] }
+
+      const permissions = await resp.json()
+      const [usd, fees] = await Promise.all([this.getBalance('USD'), this.getFeeRates()])
+      const warnings: string[] = []
+      if (permissions.can_transfer) {
+        warnings.push('This key can move money out of your account. The bot does not need that: make a key without Transfer.')
+      }
+      if (!permissions.can_trade) {
+        return { ok: false, message: 'The key works, but it is not allowed to trade. Turn on Trade for it.', warnings }
+      }
+      const details = [
+        usd !== null && `$${usd.toFixed(2)} USD available`,
+        fees && `${(fees.taker * 100).toFixed(2)}% fee per market order`,
+      ].filter(Boolean)
+      return { ok: true, message: ['Connected, trading allowed', ...details].join(' · '), warnings }
+    } catch (error) {
+      const message = error instanceof CoinbaseKeyError ? error.message : 'Could not reach Coinbase.'
+      return { ok: false, message, warnings: [] }
+    }
   }
 
   // ─── Trading ──────────────────────────────────────────────
 
   /**
-   * Place a market order (buy by USD amount, sell by base quantity).
-   *
-   * For BUY: quoteSize is the USD amount to spend.
-   * For SELL: baseSize is the quantity of the asset to sell.
+   * Ask Coinbase what a market order would cost, without placing it.
+   * BUY sizes are USD to spend, SELL sizes are the quantity of the asset.
    */
-  async placeMarketOrder(
-    productId: string,
-    side: 'BUY' | 'SELL',
-    sizeValue: number,
-  ): Promise<CoinbaseOrderResult> {
-    if (!this.hasCredentials()) {
-      return { success: false, error: 'Coinbase credentials not configured' }
-    }
-
-    const clientOrderId = crypto.randomUUID()
-    const orderConfig: Record<string, string> = {}
-
-    if (side === 'BUY') {
-      orderConfig.quote_size = sizeValue.toFixed(2)
-    } else {
-      // For sell, we need to send the base quantity
-      orderConfig.base_size = sizeValue.toString()
-    }
-
-    const body = {
-      client_order_id: clientOrderId,
-      product_id: productId,
-      side,
-      order_configuration: {
-        market_market_ioc: orderConfig,
-      },
-    }
-
+  async previewMarketOrder(productId: string, side: 'BUY' | 'SELL', size: number): Promise<CoinbaseOrderPreview> {
     try {
-      const resp = await this.signedRequest('POST', `${BROKERAGE}/orders`, body)
-      const data = await resp.json()
-
-      if (!resp.ok || !data.success) {
-        const errMsg = data.error_response?.message
-          || data.error?.message
-          || data.message
-          || `HTTP ${resp.status}`
-        console.error('[CoinbaseClient] Order failed:', errMsg, data)
-        return { success: false, error: errMsg }
-      }
-
-      const result = data.success_response || data.order || {}
-      return {
-        success: true,
-        orderId: result.order_id || clientOrderId,
-        productId,
+      const resp = await this.signedRequest('POST', `${BROKERAGE}/orders/preview`, {
+        product_id: productId,
         side,
-        status: result.status || 'PENDING',
+        order_configuration: await this.marketConfig(productId, side, size),
+      })
+      const data = await resp.json()
+      const errors: string[] = resp.ok ? data.errs ?? [] : [data.message || `HTTP ${resp.status}`]
+      return {
+        ok: errors.length === 0,
+        error: errors.join(', ') || undefined,
+        total: num(data.order_total),
+        commission: num(data.commission_total),
       }
     } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error)
-      console.error('[CoinbaseClient] Order error:', msg)
-      return { success: false, error: msg }
+      return { ok: false, error: error instanceof Error ? error.message : String(error), total: 0, commission: 0 }
     }
   }
 
   /**
-   * Place a limit order (GTC).
+   * Place a market order (buy by USD amount, sell by base quantity).
+   *
+   * A result with `uncertain` means Coinbase may or may not have the order: look it up
+   * with findOrder(clientOrderId) and never send another one before that is settled.
    */
+  async placeMarketOrder(
+    productId: string,
+    side: 'BUY' | 'SELL',
+    size: number,
+    clientOrderId: string = crypto.randomUUID(),
+  ): Promise<CoinbaseOrderResult> {
+    return this.placeOrder(productId, side, await this.marketConfig(productId, side, size), clientOrderId)
+  }
+
+  /** Place a limit order that stays open until it fills or is cancelled (GTC). */
   async placeLimitOrder(
     productId: string,
     side: 'BUY' | 'SELL',
     baseSize: number,
     limitPrice: number,
+    clientOrderId: string = crypto.randomUUID(),
   ): Promise<CoinbaseOrderResult> {
-    if (!this.hasCredentials()) {
-      return { success: false, error: 'Coinbase credentials not configured' }
-    }
-
-    const clientOrderId = crypto.randomUUID()
-    const body = {
-      client_order_id: clientOrderId,
-      product_id: productId,
-      side,
-      order_configuration: {
-        limit_limit_gtc: {
-          base_size: baseSize.toString(),
-          limit_price: limitPrice.toString(),
-        },
+    const product = await this.getProduct(productId)
+    if (!product) return { success: false, error: `Could not read Coinbase's rules for ${productId}` }
+    return this.placeOrder(productId, side, {
+      limit_limit_gtc: {
+        base_size: floorToIncrement(baseSize, product.baseIncrement),
+        limit_price: floorToIncrement(limitPrice, product.quoteIncrement),
       },
+    }, clientOrderId)
+  }
+
+  private async marketConfig(productId: string, side: 'BUY' | 'SELL', size: number) {
+    if (side === 'BUY') return { market_market_ioc: { quote_size: floorToIncrement(size, '0.01') } }
+    // An exit must not wait on the product lookup, so fall back to 8 decimals
+    const product = await this.getProduct(productId)
+    return { market_market_ioc: { base_size: floorToIncrement(size, product?.baseIncrement ?? '0.00000001') } }
+  }
+
+  private async placeOrder(
+    productId: string,
+    side: 'BUY' | 'SELL',
+    orderConfiguration: unknown,
+    clientOrderId: string,
+  ): Promise<CoinbaseOrderResult> {
+    const base = { clientOrderId, productId, side }
+    if (!this.hasCredentials()) {
+      return { ...base, success: false, error: 'Coinbase credentials not configured' }
+    }
+    try {
+      await this.getSigner()
+    } catch (error) {
+      return { ...base, success: false, error: error instanceof Error ? error.message : String(error) }
     }
 
     try {
-      const resp = await this.signedRequest('POST', `${BROKERAGE}/orders`, body)
+      const resp = await this.signedRequest('POST', `${BROKERAGE}/orders`, {
+        client_order_id: clientOrderId,
+        product_id: productId,
+        side,
+        order_configuration: orderConfiguration,
+      })
+      if (resp.status >= 500 || resp.status === 408) {
+        return { ...base, success: false, uncertain: true, error: `HTTP ${resp.status}` }
+      }
+      // An unreadable body falls through to the catch below: also uncertain
       const data = await resp.json()
 
-      if (!resp.ok || !data.success) {
-        const errMsg = data.error_response?.message || data.message || `HTTP ${resp.status}`
-        return { success: false, error: errMsg }
+      if (!resp.ok || data.success === false) {
+        const details = data.error_response ?? data
+        const error = details.message || details.error_details || details.error || `HTTP ${resp.status}`
+        console.error('[CoinbaseClient] Order refused:', error)
+        return { ...base, success: false, error }
       }
 
-      const result = data.success_response || {}
-      return {
-        success: true,
-        orderId: result.order_id || clientOrderId,
-        productId,
-        side,
-        status: result.status || 'PENDING',
-      }
+      const orderId = data.success_response?.order_id
+      if (!orderId) return { ...base, success: false, uncertain: true, error: 'Coinbase did not return an order id' }
+      return { ...base, success: true, orderId, status: 'PENDING' }
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error)
-      return { success: false, error: msg }
+      console.error('[CoinbaseClient] Order unconfirmed:', msg)
+      return { ...base, success: false, uncertain: true, error: msg }
     }
+  }
+
+  /**
+   * Wait a few seconds for an order to finish. The result can still be unfinished
+   * (check `CoinbaseClient.isOrderFinal`), and can be a partial fill.
+   */
+  async waitForOrder(orderId: string): Promise<CoinbaseOrderResult> {
+    let order = await this.getOrder(orderId)
+    for (let i = 1; i < FILL_POLL_ATTEMPTS && !isFinal(order); i++) {
+      await new Promise(resolve => setTimeout(resolve, FILL_POLL_MS))
+      order = await this.getOrder(orderId)
+    }
+    return order
+  }
+
+  /**
+   * Find an order by the id we gave it. `null` means Coinbase answered and has no such
+   * order; a failed lookup returns success: false.
+   */
+  async findOrder(productId: string, clientOrderId: string, placedAt: number): Promise<CoinbaseOrderResult | null> {
+    try {
+      const resp = await this.signedRequest('GET', `${BROKERAGE}/orders/historical/batch`, undefined, {
+        product_ids: productId,
+        start_date: new Date(placedAt - 5 * 60_000).toISOString(), // allow for a wrong local clock
+        limit: '250',
+      })
+      if (!resp.ok) return { success: false, error: `HTTP ${resp.status}` }
+      const data = await resp.json()
+      if (!Array.isArray(data.orders)) return { success: false, error: 'Unexpected order list' }
+      const order = data.orders.find((o: Record<string, string>) => o.client_order_id === clientOrderId)
+      if (order) return toOrderResult(order)
+      return data.has_next ? { success: false, error: 'Order list is incomplete' } : null
+    } catch (error) {
+      return { success: false, error: error instanceof Error ? error.message : String(error) }
+    }
+  }
+
+  static isOrderFinal(order: CoinbaseOrderResult): boolean {
+    return order.success && isFinal(order)
   }
 
   /** Cancel a pending order */
@@ -253,25 +336,15 @@ export class CoinbaseClient {
       const resp = await this.signedRequest('GET', `${BROKERAGE}/orders/historical/${orderId}`)
       if (!resp.ok) return { success: false, error: `HTTP ${resp.status}` }
 
-      const data = await resp.json()
-      const order = data.order || {}
-      return {
-        success: true,
-        orderId: order.order_id,
-        productId: order.product_id,
-        side: order.side,
-        filledSize: parseFloat(order.filled_size || '0'),
-        filledValue: parseFloat(order.filled_value || '0'),
-        avgPrice: parseFloat(order.average_filled_price || '0'),
-        status: order.status,
-      }
+      const { order } = await resp.json()
+      return order ? toOrderResult(order) : { success: false, error: 'Order not found' }
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error)
       return { success: false, error: msg }
     }
   }
 
-  // ─── Market Data (public, but still needs auth on Advanced Trade) ──
+  // ─── Market Data (public endpoints, no key needed) ────────
 
   /** Get historical candles for a product */
   async getCandles(
@@ -285,7 +358,7 @@ export class CoinbaseClient {
     const start = now - (granularitySeconds * limit)
 
     try {
-      const resp = await this.signedRequest('GET', `${BROKERAGE}/products/${productId}/candles`, undefined, {
+      const resp = await this.publicRequest(`/products/${productId}/candles`, {
         start: start.toString(),
         end: now.toString(),
         granularity,
@@ -306,20 +379,42 @@ export class CoinbaseClient {
     }
   }
 
-  /** Get current ticker price (uses best_bid/best_ask midpoint) */
+  /** Get the last traded price */
   async getTickerPrice(productId: string): Promise<number | null> {
     try {
-      const resp = await this.signedRequest('GET', `${BROKERAGE}/products/${productId}`)
+      const resp = await this.publicRequest(`/products/${productId}`)
       if (!resp.ok) return null
 
       const data = await resp.json()
-      return parseFloat(data.price || '0') || null
+      return num(data.price) || null
     } catch {
       return null
     }
   }
 
-  // ─── Helpers ──────────────────────────────────────────────
+  /** Order size rules for a product */
+  async getProduct(productId: string): Promise<CoinbaseProduct | null> {
+    const cached = this.products.get(productId)
+    if (cached && Date.now() - cached.at < CACHE_MS) return cached.product
+    try {
+      const resp = await this.publicRequest(`/products/${productId}`)
+      if (!resp.ok) return null
+      const data = await resp.json()
+      if (!data.base_increment || !data.quote_increment) return null
+      const product: CoinbaseProduct = {
+        baseIncrement: data.base_increment,
+        quoteIncrement: data.quote_increment,
+        baseMinSize: num(data.base_min_size),
+        quoteMinSize: num(data.quote_min_size),
+      }
+      this.products.set(productId, { product, at: Date.now() })
+      return product
+    } catch {
+      return null
+    }
+  }
+
+  // ─── Symbols ──────────────────────────────────────────────
 
   /** Convert symbol (BTC/ETH/SOL) to Coinbase product ID */
   static productId(symbol: string): string {
@@ -337,16 +432,25 @@ export class CoinbaseClient {
     }
   }
 
-  // ─── Signed Request ───────────────────────────────────────
+  // ─── Requests ─────────────────────────────────────────────
 
-  /**
-   * Make an authenticated request to Coinbase Advanced Trade API.
-   *
-   * Headers: CB-ACCESS-KEY, CB-ACCESS-SIGN, CB-ACCESS-TIMESTAMP
-   * Signature: HMAC-SHA256(secret, timestamp + METHOD + path + body)
-   */
+  private getSigner(): Promise<CoinbaseSigner> {
+    this.signer ??= loadCoinbaseSigner(this.apiKey, this.secret)
+    return this.signer
+  }
+
+  private publicRequest(path: string, queryParams?: Record<string, string>): Promise<Response> {
+    const query = queryParams ? `?${new URLSearchParams(queryParams)}` : ''
+    return fetch(`${BASE_PATH}${BROKERAGE}/market${path}${query}`, {
+      method: 'GET',
+      headers: { 'Cache-Control': 'no-cache' },
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    })
+  }
+
+  /** Make an authenticated request. The token covers the method and path, not the query string. */
   private async signedRequest(
-    method: string,
+    method: 'GET' | 'POST',
     path: string,
     body?: unknown,
     queryParams?: Record<string, string>,
@@ -355,38 +459,13 @@ export class CoinbaseClient {
       return new Response(null, { status: 401, statusText: 'Coinbase credentials not configured' })
     }
 
-    // Build the URL with query params (but sign ONLY the path, no query params)
-    // Coinbase HMAC prehash: timestamp + METHOD + requestPath + body
-    // requestPath must NOT include query parameters per Coinbase docs.
-    let url = `${BASE_PATH}${path}`
-
-    if (queryParams && Object.keys(queryParams).length > 0) {
-      const qs = new URLSearchParams(queryParams).toString()
-      url += `?${qs}`
-    }
-
-    const timestamp = Math.floor(Date.now() / 1000).toString()
-    const bodyStr = body ? JSON.stringify(body) : ''
-
-    const signature = await buildCoinbaseSignature(
-      this.secret,
-      timestamp,
-      method.toUpperCase(),
-      path, // sign path only, no query params
-      bodyStr,
-    )
-
-    const headers: Record<string, string> = {
-      'CB-ACCESS-KEY': this.apiKey,
-      'CB-ACCESS-SIGN': signature,
-      'CB-ACCESS-TIMESTAMP': timestamp,
-      'Content-Type': 'application/json',
-    }
-
-    return fetch(url, {
-      method: method.toUpperCase(),
-      headers,
-      body: bodyStr || undefined,
+    const jwt = await buildCoinbaseJwt(await this.getSigner(), method, path)
+    const query = queryParams ? `?${new URLSearchParams(queryParams)}` : ''
+    return fetch(`${BASE_PATH}${path}${query}`, {
+      method,
+      headers: { Authorization: `Bearer ${jwt}`, 'Content-Type': 'application/json' },
+      body: body ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     })
   }
 }

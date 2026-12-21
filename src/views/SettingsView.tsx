@@ -2,14 +2,14 @@ import React, { useState, useEffect, useCallback } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import { MatrixCard, MatrixInput, MatrixButton, MatrixToggle, MatrixSelect, MatrixBadge, MatrixNumberInput, AnimatedCounter, MatrixSlider } from '@/components/ui'
 import { useWalletStore, useSettingsStore } from '@/stores'
-import { getRequestMetrics, type BucketMetrics } from '@/services/api'
-import { realtimeService, userChannelService } from '@/services/realtime'
+import { coinbaseClient, getRequestMetrics, readCoinbaseKeyFile, type BucketMetrics } from '@/services/api'
+import { realtimeService, userChannelService, coinbaseWSService } from '@/services/realtime'
 import { makerFillTracker, type MakerFillStats } from '@/services/trading/MakerFillTracker'
 import { strategyManager } from '@/services/strategies'
 import { tradingService, riskManager } from '@/services/trading'
 import { openRouterService } from '@/services/llm'
 import { notificationService } from '@/services/notifications/NotificationService'
-import type { LLMPredictionConfig, DipArbConfig, ProjectFWConfig, WalletEntry } from '@/types'
+import type { CoinbaseConnectionCheck, LLMPredictionConfig, DipArbConfig, ProjectFWConfig, WalletEntry } from '@/types'
 import type { RiskManagerStatus } from '@/services/trading'
 import { cn } from '@/utils/cn'
 
@@ -2087,12 +2087,36 @@ const MeanReversionSettings: React.FC = () => {
   const [localKey, setLocalKey] = useState(coinbaseApiKey)
   const [localSecret, setLocalSecret] = useState(coinbaseSecret)
   const [saved, setSaved] = useState(false)
+  const [check, setCheck] = useState<CoinbaseConnectionCheck | null>(null)
+  const [checking, setChecking] = useState(false)
 
   const handleSaveCreds = () => {
-    setCoinbaseApiKey(localKey.trim())
-    setCoinbaseSecret(localSecret.trim())
+    setCheck(null)
+    let key = localKey.trim()
+    let secret = localSecret.trim()
+    try {
+      const file = readCoinbaseKeyFile(secret) ?? readCoinbaseKeyFile(key)
+      if (file) {
+        key = file.name
+        secret = file.secret
+        setLocalKey(key)
+        setLocalSecret(secret)
+      }
+    } catch (error) {
+      setCheck({ ok: false, message: error instanceof Error ? error.message : String(error), warnings: [] })
+      return
+    }
+    setCoinbaseApiKey(key)
+    setCoinbaseSecret(secret)
     setSaved(true)
     setTimeout(() => setSaved(false), 3000)
+  }
+
+  const handleCheckConnection = async () => {
+    setChecking(true)
+    coinbaseClient.setCredentials(coinbaseApiKey, coinbaseSecret)
+    setCheck(await coinbaseClient.checkConnection())
+    setChecking(false)
   }
 
   const hasCredentials = !!(coinbaseApiKey && coinbaseSecret)
@@ -2115,27 +2139,39 @@ const MeanReversionSettings: React.FC = () => {
           <h4 className="text-agent-green text-sm font-mono mb-3">Coinbase Credentials</h4>
           <div className="space-y-3">
             <MatrixInput
-              label="API Key"
+              label="API Key Name"
               type="password"
               value={localKey}
               onChange={(e) => setLocalKey(e.target.value)}
-              hint="From coinbase.com/settings/api — enable 'Trade' permission only"
+              hint="Create a Secret API Key at portal.cdp.coinbase.com with View and Trade on, Transfer off"
             />
             <MatrixInput
               label="API Secret"
               type="password"
               value={localSecret}
               onChange={(e) => setLocalSecret(e.target.value)}
-              hint="Base64-encoded secret from Coinbase"
+              hint="The private key Coinbase shows once. You can also paste the whole key file here."
             />
-            <div className="flex items-center gap-3">
+            <div className="flex flex-wrap items-center gap-3">
               <MatrixButton onClick={handleSaveCreds} variant="primary" size="sm">
                 {saved ? 'Saved!' : 'Save Credentials'}
+              </MatrixButton>
+              <MatrixButton onClick={handleCheckConnection} variant="secondary" size="sm" disabled={!hasCredentials || checking}>
+                {checking ? 'Checking…' : 'Test Connection'}
               </MatrixButton>
               <MatrixBadge variant={hasCredentials ? 'success' : 'warning'} size="sm">
                 {hasCredentials ? 'Configured' : 'Not Set'}
               </MatrixBadge>
             </div>
+            {check && (
+              <div role="status" className="text-xs font-sans space-y-1">
+                <p className={check.ok ? 'text-agent-green' : 'text-agent-red'}>{check.message}</p>
+                {check.warnings.map(w => <p key={w} className="text-agent-red">{w}</p>)}
+              </div>
+            )}
+            <p className="text-agent-text-muted text-xs font-sans">
+              Test Connection only reads your key&apos;s permissions, USD balance and fee rate. It never places an order.
+            </p>
           </div>
         </div>
 
@@ -2237,6 +2273,7 @@ const MeanReversionSettings: React.FC = () => {
           </div>
           <p className="text-agent-text-muted text-xs mt-2 font-sans">
             Tight SL/TP for mean reversion — positions exit when price reverts or hits limits. Max hold: 1 hour.
+            Both are price moves before fees: a buy and a sell at Coinbase&apos;s 0.9% rate cost about 1.8%.
           </p>
         </div>
 
@@ -2248,6 +2285,7 @@ const MeanReversionSettings: React.FC = () => {
             <li>Computes rolling mean, stddev, and Z-score (Bollinger Bands)</li>
             <li>Z-score below -{mrEntryZScore.toFixed(1)}σ = BUY (oversold dip)</li>
             <li>Z-score above +{mrExitZScore.toFixed(1)}σ or SL/TP hit = SELL</li>
+            <li>Skips a BUY when the expected move can&apos;t pay Coinbase&apos;s buy and sell fees; profit is shown after fees</li>
             <li>Executes market orders on Coinbase Advanced Trade (USD spot pairs)</li>
             <li>RiskManager circuit breaker enforces daily loss limits</li>
           </ul>
@@ -2405,11 +2443,11 @@ function formatFeedAge(lastMessageAt: number, now = Date.now()): string {
 
 const ApiUsagePanel: React.FC = () => {
   const [m, setM] = useState(() => getRequestMetrics())
-  const [feeds, setFeeds] = useState(() => ({ market: realtimeService.getStatus(), user: userChannelService.getStatus() }))
+  const [feeds, setFeeds] = useState(() => ({ market: realtimeService.getStatus(), user: userChannelService.getStatus(), coinbase: coinbaseWSService.getStatus() }))
   useEffect(() => {
     const id = window.setInterval(() => {
       setM(getRequestMetrics())
-      setFeeds({ market: realtimeService.getStatus(), user: userChannelService.getStatus() })
+      setFeeds({ market: realtimeService.getStatus(), user: userChannelService.getStatus(), coinbase: coinbaseWSService.getStatus() })
     }, 2000)
     return () => window.clearInterval(id)
   }, [])
@@ -2466,6 +2504,12 @@ const ApiUsagePanel: React.FC = () => {
             <td className={cn('text-right', feedStateClass(feeds.user.state))}>{feeds.user.state}</td>
             <td className="text-right">{formatFeedAge(feeds.user.lastMessageAt)}</td>
             <td className="text-right">{feeds.user.hasBalance ? 'balance live' : 'balance via REST'}{feeds.user.stallReconnects > 0 ? `, ${feeds.user.stallReconnects} stall restarts` : ''}</td>
+          </tr>
+          <tr>
+            <td className="py-0.5">Coinbase prices</td>
+            <td className={cn('text-right', feedStateClass(feeds.coinbase.state))}>{feeds.coinbase.state}</td>
+            <td className="text-right">{formatFeedAge(feeds.coinbase.lastMessageAt)}</td>
+            <td className="text-right">{feeds.coinbase.state === 'connected' ? 'Crypto Up/Down spot source' : 'using backup prices'}{feeds.coinbase.stallReconnects > 0 ? `, ${feeds.coinbase.stallReconnects} stall restarts` : ''}</td>
           </tr>
         </tbody>
       </table>

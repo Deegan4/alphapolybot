@@ -406,3 +406,25 @@ describe('needsUpDownDiscovery (rollover pre-fetch)', () => {
     expect(needsUpDownDiscovery([end], end - 62_000, 5 * 60_000, 1)).toBe(true)
   })
 })
+
+describe('spot price buffers', () => {
+  type Internals = {
+    pushHighFreq: (source: 'coinbase' | 'binance', asset: string, price: number, timestamp: number) => void
+    highFreqFor: (asset: string, priceSource: string) => Array<{ price: number; timestamp: number }>
+  }
+
+  it('never mixes Coinbase and Binance readings', () => {
+    const s = new BtcUpDownStrategy() as unknown as Internals
+    s.pushHighFreq('coinbase', 'BTC', 100, 1_000)
+    s.pushHighFreq('binance', 'BTC', 101, 1_000)
+    expect(s.highFreqFor('BTC', 'coinbase').map(r => r.price)).toEqual([100])
+    expect(s.highFreqFor('BTC', 'rtds').map(r => r.price)).toEqual([101])
+  })
+
+  it('starts the Coinbase buffer over after an outage', () => {
+    const s = new BtcUpDownStrategy() as unknown as Internals
+    s.pushHighFreq('coinbase', 'BTC', 100, 1_000)
+    s.pushHighFreq('coinbase', 'BTC', 105, 62_000)
+    expect(s.highFreqFor('BTC', 'coinbase').map(r => r.price)).toEqual([105])
+  })
+})

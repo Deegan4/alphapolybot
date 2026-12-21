@@ -145,8 +145,14 @@ export class RiskManager {
   /**
    * Pre-trade validation gate (synchronous)
    * Checks are ordered cheapest-first for fast rejection
+   *
+   * @param otherVenueBalance - cash at another exchange (Coinbase) that pays for this trade.
+   *   Size limits are then measured against it, and the Polymarket wallet's drawdown and
+   *   reservations are left out. Loss limits and the emergency stop always apply.
    */
-  validateTrade(tradeAmountUSDC: number, conditionId?: string, category?: string): RiskCheckResult {
+  validateTrade(
+    tradeAmountUSDC: number, conditionId?: string, category?: string, otherVenueBalance?: number,
+  ): RiskCheckResult {
     // Risk management disabled: skip all checks
     if (!this.config.enabled) {
       return { allowed: true }
@@ -212,12 +218,13 @@ export class RiskManager {
     }
 
     // 5. Read wallet balance — used by drawdown, concentration, and balance checks below.
-    const { balance: currentBalance } = useWalletStore.getState()
-    const reserved = this.capitalReservationFns.reduce((sum, fn) => sum + (fn() ?? 0), 0)
+    const usesWallet = otherVenueBalance === undefined
+    const currentBalance = usesWallet ? useWalletStore.getState().balance : otherVenueBalance
+    const reserved = usesWallet ? this.capitalReservationFns.reduce((sum, fn) => sum + (fn() ?? 0), 0) : 0
     const tradeable = currentBalance - reserved
 
     // 5a. Max drawdown check — triggers emergency stop if balance drops too far from peak
-    if (this.peakBalance > 0 && currentBalance > 0) {
+    if (usesWallet && this.peakBalance > 0 && currentBalance > 0) {
       const drawdown = (this.peakBalance - currentBalance) / this.peakBalance
       if (drawdown >= this.config.maxDrawdownPercent) {
         this.emergencyStop(`Max drawdown breached: ${(drawdown * 100).toFixed(1)}% from peak $${this.peakBalance.toFixed(2)}`)
@@ -229,7 +236,7 @@ export class RiskManager {
       }
     }
     // Update peak balance tracking
-    if (currentBalance > this.peakBalance) {
+    if (usesWallet && currentBalance > this.peakBalance) {
       this.peakBalance = currentBalance
     }
 

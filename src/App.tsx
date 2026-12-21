@@ -137,6 +137,12 @@ const App: React.FC = () => {
         })
       }).catch(() => {})
 
+      // Coinbase's public price stream: preferred spot source for Crypto Up/Down.
+      // Reconnects by itself; the feeds above take over while it is down.
+      import('@/services/realtime/CoinbaseWSService')
+        .then(({ coinbaseWSService }) => coinbaseWSService.connect())
+        .catch(() => {})
+
       // Start periodic auto-pruning (every 6 hours)
       // Cleans IndexedDB stores, in-memory collections, and expired localStorage
       const PRUNE_INTERVAL_MS = 6 * 60 * 60 * 1000
