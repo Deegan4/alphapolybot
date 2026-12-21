@@ -65,6 +65,8 @@ export class TradingService {
   private config: TradingConfig
   private lastOrderTime = 0
   private inFlightTrades = new Map<string, number>() // tradeId → USD amount
+  /** Orders the exchange never confirmed or refused, by market. Nothing new is sent there until settled. */
+  private unconfirmedOrders = new Map<string, { request: OrderRequest; sinceMs: number }>()
 
   constructor(config: Partial<TradingConfig> = {}) {
     // Read persisted dryRun from Zustand store (synchronous — safe in non-React code)
@@ -235,6 +237,8 @@ export class TradingService {
       postOnly: true,
     }
     const result = await this.executeOrder(request, undefined, { countFailure: false })
+    // The maker order may exist: a taker order on top of it could buy twice
+    if (result.uncertain) return result
     if (!result.success) {
       console.log(`[TradingService] Maker entry not placed (${result.error}) — falling back to taker`)
       import('./MakerFillTracker').then(m => m.makerFillTracker.recordRejected(gtdMeta.strategy)).catch(() => {})
@@ -572,6 +576,21 @@ export class TradingService {
       }
     }
 
+    // An earlier order in this market is still unaccounted for: settle it before sending another
+    const earlier = this.unconfirmedOrders.get(request.marketSlug)
+    if (earlier) {
+      const settled = await this.settleUnconfirmedOrder(earlier.request, earlier.sinceMs, 1)
+      const sameTrade = earlier.request.side === request.side && earlier.request.outcome === request.outcome
+      if (settled.uncertain && this.unconfirmedOrders.has(request.marketSlug)) {
+        this.inFlightTrades.delete(tradeId)
+        return settled
+      }
+      if (settled.success && sameTrade) {
+        this.inFlightTrades.delete(tradeId)
+        return this.recordPlacedOrder(earlier.request, settled)
+      }
+    }
+
     let lastError: string | undefined
     let failureReason: 'transient' | 'structural' | undefined
 
@@ -582,59 +601,20 @@ export class TradingService {
 
         // Place the order. A latency stopgap reject ("Order Processing Max
         // Delay Exceeded") is transient and may be resubmitted once.
-        let result = await polymarketUSClient.placeOrder(request)
-        if (!result.success && isTransientLatencyReject(result.error)) {
+        let result = await this.submitOrder(request)
+        if (!result.success && !result.uncertain && isTransientLatencyReject(result.error)) {
           console.warn(`[TradingService] Exchange latency reject — resubmitting once: ${result.error}`)
-          result = await polymarketUSClient.placeOrder(request)
+          result = await this.submitOrder(request)
+        }
+        if (result.uncertain) {
+          this.inFlightTrades.delete(tradeId)
+          riskManager.recordTradeResult(false, 0)
+          return result
         }
 
         if (result.success) {
-          this.lastOrderTime = Date.now()
           this.inFlightTrades.delete(tradeId)
-          riskManager.recordTradeResult(true)
-          // Track per-market exposure for concentration limits
-          if (request.side === 'BUY') {
-            riskManager.recordMarketExposure(request.marketSlug, orderDollarValue)
-          }
-
-          // Query actual fill data if not in response
-          if (result.orderId && !result.filledSize) {
-            try {
-              const orderDetails = await polymarketUSClient.getOrder(result.orderId)
-              if (orderDetails) {
-                result.filledSize = orderDetails.filledSize ?? result.filledSize
-                result.avgPrice = orderDetails.price
-                  ? reportedPriceForOutcome(orderDetails.price, request.outcome, request.price)
-                  : result.avgPrice
-              }
-            } catch {
-              // Best-effort
-            }
-          }
-
-          // Log trade for backtest framework
-          tradeLogger.logEntry({
-            marketId: request.marketSlug,
-            conditionId: request.marketSlug,
-            question: '',
-            outcomes: [],
-            strategy: 'llm',
-            side: request.side,
-            outcome: request.outcome ?? '',
-            marketPrice: request.price,
-            kellyFraction: 0,
-            kellyBetSize: orderDollarValue,
-            actualBetSize: orderDollarValue,
-            orderType: request.type === 'FOK' ? 'FOK' : request.type === 'GTD' ? 'GTD' : 'GTC',
-            fillPrice: result.avgPrice,
-            filledSize: result.filledSize,
-            slippage: result.avgPrice && request.price ? Math.abs(result.avgPrice - request.price) / request.price : undefined,
-            executionTimeMs: Date.now() - (this.lastOrderTime || Date.now()),
-            success: true,
-            orderId: result.orderId,
-          })
-
-          return result
+          return this.recordPlacedOrder(request, result)
         }
 
         lastError = result.error
@@ -704,7 +684,13 @@ export class TradingService {
         }
 
         console.log(`[TradingService] FOK killed → submitting GTD fallback (expires in ${this.config.gtcExpiryMs / 60000}m)`)
-        const gtdResult = await polymarketUSClient.placeOrder(gtdRequest)
+        const gtdResult = await this.submitOrder(gtdRequest)
+
+        if (gtdResult.uncertain || (gtdResult.success && !gtdResult.orderId)) {
+          // Lost confirmation: either already filled, or unknown and must not be retried
+          this.inFlightTrades.delete(tradeId)
+          return gtdResult.success ? this.recordPlacedOrder(gtdRequest, gtdResult) : gtdResult
+        }
 
         if (gtdResult.success && gtdResult.orderId) {
           this.lastOrderTime = Date.now()
@@ -735,6 +721,106 @@ export class TradingService {
       success: false,
       error: lastError || `Order failed after ${this.config.maxRetries} attempts`,
     }
+  }
+
+  /** Book-keeping for an order the exchange accepted: risk, fill details, trade log */
+  private async recordPlacedOrder(request: OrderRequest, result: OrderResult): Promise<OrderResult> {
+    const orderDollarValue = request.price * request.size
+    this.lastOrderTime = Date.now()
+    riskManager.recordTradeResult(true)
+    // Track per-market exposure for concentration limits
+    if (request.side === 'BUY') {
+      riskManager.recordMarketExposure(request.marketSlug, orderDollarValue)
+    }
+
+    // Query actual fill data if not in response
+    if (result.orderId && !result.filledSize) {
+      try {
+        const orderDetails = await polymarketUSClient.getOrder(result.orderId)
+        if (orderDetails) {
+          result.filledSize = orderDetails.filledSize ?? result.filledSize
+          result.avgPrice = orderDetails.price
+            ? reportedPriceForOutcome(orderDetails.price, request.outcome, request.price)
+            : result.avgPrice
+        }
+      } catch {
+        // Best-effort
+      }
+    }
+
+    // Log trade for backtest framework
+    tradeLogger.logEntry({
+      marketId: request.marketSlug,
+      conditionId: request.marketSlug,
+      question: '',
+      outcomes: [],
+      strategy: 'llm',
+      side: request.side,
+      outcome: request.outcome ?? '',
+      marketPrice: request.price,
+      kellyFraction: 0,
+      kellyBetSize: orderDollarValue,
+      actualBetSize: orderDollarValue,
+      orderType: request.type === 'FOK' ? 'FOK' : request.type === 'GTD' ? 'GTD' : 'GTC',
+      fillPrice: result.avgPrice,
+      filledSize: result.filledSize,
+      slippage: result.avgPrice && request.price ? Math.abs(result.avgPrice - request.price) / request.price : undefined,
+      executionTimeMs: Date.now() - (this.lastOrderTime || Date.now()),
+      success: true,
+      orderId: result.orderId,
+    })
+
+    return result
+  }
+
+  /**
+   * Send one order. If the exchange never answers, find out what happened to
+   * the order instead of sending it again, which could buy or sell twice.
+   */
+  private async submitOrder(request: OrderRequest): Promise<OrderResult> {
+    const sinceMs = Date.now()
+    const result = await polymarketUSClient.placeOrder(request)
+    if (!result.uncertain) return result
+    console.warn(`[TradingService] No confirmation for ${request.side} ${request.marketSlug} (${result.error}) — checking the exchange`)
+    this.unconfirmedOrders.set(request.marketSlug, { request: { ...request }, sinceMs })
+    return this.settleUnconfirmedOrder(request, sinceMs)
+  }
+
+  /**
+   * Look for an unconfirmed order on the exchange. Success when it is found.
+   * Otherwise `uncertain`, so callers do not resend; the market stays blocked
+   * only while the exchange cannot be asked.
+   */
+  private async settleUnconfirmedOrder(request: OrderRequest, sinceMs: number, checks = 3): Promise<OrderResult> {
+    let answered = false
+    for (let i = 0; i < checks; i++) {
+      if (i > 0) await new Promise(r => setTimeout(r, 2000))
+      try {
+        const found = await polymarketUSClient.findUnconfirmedOrder(request, sinceMs)
+        answered = true
+        if (found) {
+          this.unconfirmedOrders.delete(request.marketSlug)
+          activityLogger.logInfo(`Order in ${request.marketSlug} went through although its confirmation was lost`)
+          return {
+            success: true,
+            orderId: found.orderId,
+            filledSize: found.filledSize || undefined,
+            avgPrice: found.avgPrice,
+            pending: found.filledSize === 0,
+          }
+        }
+      } catch (error) {
+        answered = false
+        console.warn('[TradingService] Could not check the unconfirmed order:', error)
+      }
+    }
+
+    if (answered) {
+      this.unconfirmedOrders.delete(request.marketSlug)
+      return { success: false, uncertain: true, error: 'Order was not confirmed and was not found on the exchange — not resent' }
+    }
+    activityLogger.logError(`Order in ${request.marketSlug} is unconfirmed. Check your Polymarket account; no new orders go to this market until it is settled.`)
+    return { success: false, uncertain: true, error: 'Order status unknown — not resent' }
   }
 
   /**

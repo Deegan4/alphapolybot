@@ -1,12 +1,48 @@
 import { defineConfig, loadEnv, type Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
 import path from 'path'
+import { readFileSync } from 'node:fs'
+import type { IncomingMessage } from 'node:http'
 import { WebSocketServer, WebSocket as WS } from 'ws'
 import { HttpsProxyAgent } from 'https-proxy-agent'
 
 // Outbound connections from the dev server honour HTTPS_PROXY (corporate
 // proxies, cloud sandboxes). Without it they go direct, as before.
 const upstreamAgent = process.env.HTTPS_PROXY ? new HttpsProxyAgent(process.env.HTTPS_PROXY) : undefined
+
+// WebSockets skip the browser's same-origin rule, so any website could otherwise
+// connect to the bridges below while the dev server runs.
+function isSameOrigin(req: IncomingMessage): boolean {
+  try {
+    return new URL(req.headers.origin ?? '').host === req.headers.host
+  } catch {
+    return false
+  }
+}
+
+// Netlify sends the CSP as a header (netlify.toml). Other hosts ignore that file,
+// so builds also carry the same policy in index.html. frame-ancestors only works
+// as a header, so hosts other than Netlify still need to set that one.
+function cspMetaTag(): Plugin {
+  return {
+    name: 'csp-meta-tag',
+    apply: 'build',
+    transformIndexHtml(html) {
+      const toml = readFileSync(path.resolve(__dirname, 'netlify.toml'), 'utf8')
+      const header = /Content-Security-Policy = """([\s\S]*?)"""/.exec(toml)?.[1]
+      if (!header) throw new Error('No Content-Security-Policy found in netlify.toml')
+      const policy = header
+        .replace(/\\\n/g, ' ')
+        .split(';')
+        .map((d) => d.trim().replace(/\s+/g, ' '))
+        .filter((d) => d && !d.startsWith('frame-ancestors'))
+        .join('; ')
+      const charset = '<meta charset="UTF-8" />'
+      if (!html.includes(charset)) throw new Error('index.html has no charset tag to put the CSP after')
+      return html.replace(charset, `${charset}\n    <meta http-equiv="Content-Security-Policy" content="${policy}" />`)
+    },
+  }
+}
 
 // Plugin to proxy Binance WebSocket via a WS-to-WS bridge with auto-reconnect.
 // Vite's built-in ws:true proxy doesn't reliably handle upgrades because
@@ -22,6 +58,7 @@ function binanceWsProxy(): Plugin {
 
       server.httpServer?.on('upgrade', (req, socket, head) => {
         if (req.url?.startsWith('/ws/binance')) {
+          if (!isSameOrigin(req)) { socket.destroy(); return }
           wss.handleUpgrade(req, socket, head, (clientWs) => {
             const targetPath = req.url!.replace(/^\/ws\/binance/, '')
             const targetUrl = `wss://stream.binance.us:9443${targetPath}`
@@ -142,7 +179,7 @@ function pmUsWsBridge(): Plugin {
         const keyId = url.searchParams.get('k')
         const timestamp = url.searchParams.get('t')
         const signature = url.searchParams.get('s')
-        if (!ALLOWED_PATHS.has(path) || !keyId || !timestamp || !signature) {
+        if (!isSameOrigin(req) || !ALLOWED_PATHS.has(path) || !keyId || !timestamp || !signature) {
           socket.destroy()
           return
         }
@@ -198,7 +235,7 @@ export default defineConfig(({ mode }) => {
   return {
     // Strict CSP dev mode disables the React plugin to avoid react-refresh
     // preamble injection in index.html.
-    plugins: strictCspDev ? [pmUsWsBridge()] : [react(), binanceWsProxy(), pmUsWsBridge()],
+    plugins: strictCspDev ? [pmUsWsBridge()] : [react(), binanceWsProxy(), pmUsWsBridge(), cspMetaTag()],
     resolve: {
       alias: {
         '@': path.resolve(__dirname, './src'),
@@ -206,7 +243,8 @@ export default defineConfig(({ mode }) => {
     },
     server: {
       port: 4000,
-      host: '0.0.0.0',
+      // This computer only. To test on a phone: npm run dev -- --host, on a network you trust
+      host: 'localhost',
       open: !process.env.HTTPS_PROXY && !process.env.CI,
       proxy: {
         '/api/pm-us': {

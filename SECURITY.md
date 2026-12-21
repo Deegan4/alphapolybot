@@ -24,8 +24,11 @@ If you discover a security vulnerability in AlphaPolyBot, please report it respo
 ## Secure Development Practices
 
 - **Wallet credentials** are stored in encrypted localStorage via `secureStorage` with AES-GCM
-- **API keys** are stored in Zustand persist (browser localStorage) — use `.env` for server-side keys
-- **CSP headers** are configured in production (`netlify.toml`) and testable via `npm run dev:strict-csp`
+- **API keys** are entered in Settings and saved encrypted. Without HTTPS or localhost they are not saved at all
+- **`VITE_` variables** are public in a build. Never put a key or seed phrase in one
+- **Dev server** listens on this computer only. Do not expose it to the internet
+- **Emergency stop and loss history** are saved, so a restart does not clear them
+- **CSP headers** are configured in production (`netlify.toml`), copied into the built `index.html`, and testable via `npm run dev:strict-csp`
 - **No eval()** — Vite build uses esbuild transform, no runtime code generation
 - **Dedicated wallet** — documentation instructs users to never use their primary wallet
 

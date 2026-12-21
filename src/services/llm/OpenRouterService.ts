@@ -6,11 +6,8 @@ import { formatContextForPrompt, formatCryptoDataForPrompt, type MarketContext }
  * OpenRouter LLM Service
  * Provides AI-powered market analysis with web search capabilities
  * 
- * API Key Resolution Order:
- * 1. Constructor parameter (explicit)
- * 2. Settings store (user-configured via UI)
- * 3. localStorage (legacy/backup)
- * 4. Environment variable (VITE_OPENROUTER_API_KEY)
+ * API key: entered in Settings (App.tsx passes it in with setApiKey), else the
+ * legacy localStorage key, else VITE_OPENROUTER_API_KEY on the dev server only.
  */
 export class OpenRouterService {
   private apiKey: string
@@ -44,35 +41,15 @@ export class OpenRouterService {
     // 1. Explicit parameter takes priority
     if (explicitKey) return explicitKey
     
-    // 2. Check settings store (persisted user config)
-    try {
-      const settingsData = localStorage.getItem('alphapolybot-settings')
-      if (settingsData) {
-        const parsed = JSON.parse(settingsData)
-        if (parsed?.state?.openRouterApiKey) {
-          return parsed.state.openRouterApiKey
-        }
-      }
-    } catch (e) {
-      console.warn('[OpenRouterService] Failed to read settings store:', e)
-    }
-    
-    // 3. Legacy plaintext key (pre-encryption installs). migrateLegacyKeys
+    // 2. Legacy plaintext key (pre-encryption installs). migrateLegacyKeys
     //    moves this into the encrypted store at startup and deletes it, so
     //    this only ever fires before that migration has run.
     const legacyKey = localStorage.getItem('OPENROUTER_API_KEY')
     if (legacyKey) return legacyKey
-    
-    // 4. Environment variable
-    return import.meta.env.VITE_OPENROUTER_API_KEY || ''
-  }
 
-  /**
-   * Refresh API key from all sources (call after settings change)
-   */
-  refreshApiKey(): void {
-    this.apiKey = this.resolveApiKey()
-    console.log('[OpenRouterService] API key refreshed:', this.apiKey ? 'configured' : 'not set')
+    // 3. .env, on the local dev server only. A build would put the key in
+    //    public JavaScript, so production never reads it.
+    return import.meta.env.DEV ? import.meta.env.VITE_OPENROUTER_API_KEY || '' : ''
   }
 
   /**

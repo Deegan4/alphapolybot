@@ -53,6 +53,7 @@ import {
   priceDataFromBbo,
   orderBookFromWire,
   reportedPriceForOutcome,
+  isUnconfirmedOrderError,
   netPositionQty,
   qtyBought,
   usdBalance,
@@ -492,7 +493,11 @@ export class PolymarketUSClient {
       }
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Order failed'
-      return { success: false, error: message }
+      return {
+        success: false,
+        error: message,
+        ...(isUnconfirmedOrderError((err as { status?: number })?.status, message) ? { uncertain: true } : {}),
+      }
     }
   }
 
@@ -719,6 +724,43 @@ export class PolymarketUSClient {
       if (trades.length >= limit) break
     }
     return trades
+  }
+
+  /**
+   * What the exchange knows about an order whose reply never arrived: a resting
+   * order, or fills in this market since `sinceMs`. Throws when the exchange
+   * cannot be asked. Trade history has no side or order id, so any fill in the
+   * market in that time is taken to be this order's.
+   */
+  async findUnconfirmedOrder(request: OrderRequest, sinceMs: number): Promise<{ orderId?: string; filledSize: number; avgPrice?: number } | null> {
+    const sdk = this.getAuthSDK()
+    const cutoff = sinceMs - 5_000 // tolerate clock differences
+    const [open, activity] = await Promise.all([
+      this.getOpenOrders([request.marketSlug]),
+      sdk.portfolio.activities({ marketSlug: request.marketSlug, types: ['ACTIVITY_TYPE_TRADE'], limit: 50 }),
+    ])
+
+    const intent = resolveIntent(request.side, request.outcome)
+    const apiPrice = toApiPrice(request.price, request.outcome)
+    const resting = open.find(o =>
+      o.marketSlug === request.marketSlug && o.intent === intent && o.size === request.size &&
+      Math.abs(o.price - apiPrice) < 0.005 && o.createdAt.getTime() >= cutoff)
+    if (resting) return { orderId: resting.id, filledSize: resting.filledSize ?? 0, avgPrice: resting.avgPrice || undefined }
+
+    let qty = 0
+    let value = 0
+    for (const { trade } of activity.activities ?? []) {
+      if (!trade || trade.marketSlug !== request.marketSlug) continue
+      if (!(Date.parse(trade.createTime ?? trade.updateTime ?? '') >= cutoff)) continue
+      const size = parseFloat(trade.qty || '0')
+      qty += size
+      value += size * amountToNumber(trade.price)
+    }
+    if (qty <= 0) return null
+    return {
+      filledSize: Math.min(qty, request.size),
+      avgPrice: reportedPriceForOutcome(value / qty, request.outcome, request.price),
+    }
   }
 
   /** Get account activities */

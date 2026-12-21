@@ -393,6 +393,16 @@ export function isTransientLatencyReject(message?: string | null): boolean {
 }
 
 /**
+ * An order request that failed without an answer from the exchange (timeout,
+ * dropped connection, 5xx) may still have been accepted. An explicit reject
+ * reason means it was not. No status means the request was never sent.
+ */
+export function isUnconfirmedOrderError(status: number | undefined, message?: string | null): boolean {
+  if (status === undefined || isTransientLatencyReject(message)) return false
+  return status === 0 || status === 408 || status >= 500
+}
+
+/**
  * Limit price for a maker-only (post-only) buy, in the outcome's terms.
  * Improves the best bid by one tick when the spread allows it, otherwise
  * joins the bid; always strictly below the best ask so the order rests.

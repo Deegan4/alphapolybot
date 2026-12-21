@@ -56,7 +56,7 @@ const App: React.FC = () => {
       // Unlock the keyring before anything reads or writes credentials.
       // Without this, secureStorage has no key and writes plaintext.
       const encryptionReady = await secureStorage.initializeDeviceKey()
-      console.log(`[App] Credential encryption ${encryptionReady ? 'active (AES-256-GCM)' : 'UNAVAILABLE — storing plaintext'}`)
+      console.log(`[App] Credential encryption ${encryptionReady ? 'active (AES-256-GCM)' : 'UNAVAILABLE — keys will not be saved'}`)
 
       // Persisted settings are encrypted, so hydration is async. Wait for it
       // before any code path reads API keys or wallet credentials.
@@ -73,12 +73,16 @@ const App: React.FC = () => {
 
       // Hydrate activity log from storage (restores history across refreshes)
       await activityLogger.loadFromStorage()
+      if (!encryptionReady) {
+        activityLogger.logWarning('This page is not on HTTPS or localhost, so API keys cannot be encrypted. They will be forgotten when the page closes.')
+      }
 
       // Hydrate trade records from IndexedDB (restores trade history across refreshes)
       await tradeLogger.hydrate()
 
-      // Initialize risk manager (subscribes to activity logger for error monitoring)
-      riskManager.initialize()
+      // Initialize risk manager: applies the saved limits (settings are hydrated by now)
+      // and restores the emergency stop and loss history from before the restart
+      await riskManager.initialize()
       console.log('[App] Risk manager initialized')
 
       // Initialize position lifecycle manager (stop-loss / take-profit enforcement)
@@ -105,7 +109,12 @@ const App: React.FC = () => {
       // Hydrate Coinbase credentials from persisted settings into the singleton client.
       // Zustand persist restores store state on reload, but the CoinbaseClient singleton
       // only receives credentials via setter side-effects — so we push them here on init.
-      const { coinbaseApiKey, coinbaseSecret } = useSettingsStore.getState()
+      const { coinbaseApiKey, coinbaseSecret, polyBacktestApiKey } = useSettingsStore.getState()
+      if (polyBacktestApiKey) {
+        import('@/services/api/PolyBacktestClient')
+          .then(({ polyBacktestClient }) => polyBacktestClient.setApiKey(polyBacktestApiKey))
+          .catch(() => {})
+      }
       if (coinbaseApiKey && coinbaseSecret) {
         import('@/services/api/CoinbaseClient').then(({ coinbaseClient }) => {
           coinbaseClient.setCredentials(coinbaseApiKey, coinbaseSecret)
@@ -229,7 +238,7 @@ const App: React.FC = () => {
 
   return (
     <ErrorBoundary>
-      <BrowserRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
+      <BrowserRouter>
         <Suspense fallback={<MatrixLoading />}>
           <Routes>
             {/* Dashboard: full-width, no sidebar */}

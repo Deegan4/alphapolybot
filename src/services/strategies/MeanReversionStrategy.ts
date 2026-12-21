@@ -431,7 +431,8 @@ export class MeanReversionStrategy extends BaseStrategy {
         return
       }
     } catch (error) {
-      this.logError('RiskManager check failed', error)
+      this.logError('RiskManager check failed — not buying', error)
+      return
     }
 
     const dryRun = useSettingsStore.getState().dryRun

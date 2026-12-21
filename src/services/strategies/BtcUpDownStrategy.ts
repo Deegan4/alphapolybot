@@ -878,7 +878,7 @@ export class BtcUpDownStrategy extends BaseStrategy {
       let historicalWinRate: number | null = null
       let historicalSampleSize = 0
       try {
-        const apiKey = useSettingsStore.getState().polyBacktestApiKey || import.meta.env.VITE_POLYBACKTEST_API_KEY
+        const apiKey = useSettingsStore.getState().polyBacktestApiKey || (import.meta.env.DEV && import.meta.env.VITE_POLYBACKTEST_API_KEY)
         if (apiKey) {
           const { historicalEnrichment } = await import('./btcupdown/HistoricalEnrichment')
           const hour = new Date().getUTCHours()

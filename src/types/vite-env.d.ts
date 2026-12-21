@@ -1,7 +1,7 @@
 /// <reference types="vite/client" />
 
 interface ImportMetaEnv {
-  // LLM
+  // LLM (key: dev server only, never read by a build)
   readonly VITE_OPENROUTER_API_KEY: string
   readonly VITE_OPENROUTER_BASE_URL: string
   // Polymarket US base URL overrides (optional; see .env.example)
@@ -13,9 +13,7 @@ interface ImportMetaEnv {
   readonly VITE_COINGECKO_API_URL: string
   readonly VITE_RTDS_WS_URL: string
   readonly VITE_GAS_STATION_URL: string
-  // Coinbase (Mean Reversion) and PolyBacktest (BTC Up/Down history)
-  readonly VITE_COINBASE_API_KEY: string
-  readonly VITE_COINBASE_SECRET: string
+  // PolyBacktest, BTC Up/Down history (key: dev server only)
   readonly VITE_POLYBACKTEST_API_KEY: string
   readonly VITE_POLYBACKTEST_API_URL: string
   // App

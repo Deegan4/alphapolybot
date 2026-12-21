@@ -76,9 +76,8 @@ class SecureStorage {
    * Initialize with this device's non-extractable key from the keyring.
    *
    * This is what the app calls at startup. Without it `cryptoKey` stays null
-   * and every `set(..., { encrypt: true })` silently writes plaintext — which
-   * is exactly the bug this exists to close. Returns whether encryption is
-   * actually available; false means the caller is storing in the clear.
+   * and every `set(..., { encrypt: true })` throws. Returns whether encryption
+   * is available.
    */
   async initializeDeviceKey(): Promise<boolean> {
     const key = await getDeviceKey()
@@ -89,9 +88,13 @@ class SecureStorage {
   }
 
   /**
-   * Store a value in local storage (optionally encrypted with AES-GCM)
+   * Store a value in local storage (optionally encrypted with AES-GCM).
+   * Throws when encryption is asked for but unavailable, never writing a secret in the clear.
    */
   async set<T>(key: string, value: T, options: StorageOptions = {}): Promise<void> {
+    if (options.encrypt && !this.cryptoKey) {
+      throw new Error(`Cannot store "${key}": encryption is unavailable (needs HTTPS or localhost)`)
+    }
     const storageKey = STORAGE_PREFIX + key
     const item: StoredItem<T> = {
       value,

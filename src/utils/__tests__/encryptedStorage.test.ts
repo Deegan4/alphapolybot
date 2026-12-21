@@ -183,6 +183,19 @@ describe('encryptedPersistStorage', () => {
     expect(await storage.getItem('absent')).toBeNull()
   })
 
+  it('drops secrets instead of writing them in the clear without a key', async () => {
+    vi.stubGlobal('indexedDB', undefined)
+    try {
+      const storage = createEncryptedPersistStorage<{ coinbaseSecret: string; theme: string }>(['coinbaseSecret'])
+      await storage.setItem('k', { state: { coinbaseSecret: 'super-secret-value', theme: 'dark' }, version: 1 })
+      expect(localStorage.getItem('k')).not.toContain('super-secret-value')
+      expect((await storage.getItem('k'))!.state.theme).toBe('dark')
+    } finally {
+      vi.unstubAllGlobals()
+      __resetDeviceKeyCache()
+    }
+  })
+
   it('removes items', async () => {
     const storage = createEncryptedPersistStorage<{ x: number }>()
     await storage.setItem('k', { state: { x: 1 }, version: 1 })

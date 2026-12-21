@@ -115,6 +115,8 @@ export interface OrderResult {
   filledSize?: number
   avgPrice?: number
   pending?: boolean  // true if GTD order placed but not yet filled
+  /** The exchange never confirmed or refused this order, so it may have gone through: do not resend */
+  uncertain?: boolean
   executions?: Array<{
     id: string
     lastShares?: string
