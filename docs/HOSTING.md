@@ -24,6 +24,7 @@ Without the live order-book feed, Up/Down positions are held until their window 
 | `COINS` | `BTC,ETH,SOL` | `XRP` works for Up/Down only |
 | `PAPER_BALANCE_USD` | `100` | Pretend balance used for sizing and risk checks |
 | `DAILY_LOSS_LIMIT_USD`, `WEEKLY_LOSS_LIMIT_USD` | `50`, `150` | Penny mode applies a fifth of these |
+| `MAX_LOSSES_IN_A_ROW` | `20` | The app's own limit is 5, which cheap Up/Down bets reach often and would stop the recording |
 | `RESUME_AFTER_HALT_MIN` | `60` | Pause after the risk manager stops trading |
 | `DATA_DIR` | `/data` in the image | Where history is saved |
 

@@ -34,6 +34,7 @@ async function main(): Promise<void> {
     openRouterApiKey: config.openRouterApiKey,
     dailyLossLimit: config.dailyLossLimit,
     weeklyLossLimit: config.weeklyLossLimit,
+    consecutiveFailureLimit: config.maxLossesInARow,
     btcEnableBtc: has('BTC'), btcEnableEth: has('ETH'), btcEnableSol: has('SOL'), btcEnableXrp: has('XRP'),
     mrEnableBtc: has('BTC'), mrEnableEth: has('ETH'), mrEnableSol: has('SOL'),
   })
@@ -60,7 +61,7 @@ async function main(): Promise<void> {
   if (snapshot) console.log(`[Server] Restored ${await restoreStores(snapshot)} saved records`)
   await activityLogger.loadFromStorage()
   await tradeLogger.hydrate()
-  riskManager.initialize()
+  await riskManager.initialize()
   positionLifecycleManager.initialize()
   await strategyManager.initialize()
 

@@ -15,6 +15,8 @@ export interface ServerConfig {
   paperBalance: number
   dailyLossLimit: number
   weeklyLossLimit: number
+  /** Losing trades in a row before the risk manager halts */
+  maxLossesInARow: number
   /** Minutes to wait after the risk manager halts the dry run before resuming */
   resumeAfterHaltMin: number
   openRouterApiKey: string
@@ -61,6 +63,7 @@ export function loadConfig(env: Env): ServerConfig {
     paperBalance: positive(env, 'PAPER_BALANCE_USD', 100),
     dailyLossLimit: positive(env, 'DAILY_LOSS_LIMIT_USD', 50),
     weeklyLossLimit: positive(env, 'WEEKLY_LOSS_LIMIT_USD', 150),
+    maxLossesInARow: positive(env, 'MAX_LOSSES_IN_A_ROW', 20),
     resumeAfterHaltMin: positive(env, 'RESUME_AFTER_HALT_MIN', 60),
     openRouterApiKey,
   }
