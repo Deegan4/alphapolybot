@@ -725,6 +725,7 @@ export interface MeanRevConfig {
   stopLossPercent: number       // Hard SL (default 0.03 = 3%)
   takeProfitPercent: number     // Hard TP (default 0.02 = 2%)
   maxHoldMs: number             // Force exit after N ms (default 3_600_000 = 1hr)
+  takerFeeRate: number          // Assumed until the account's own rate is read (default 0.009 = 0.9%)
 }
 
 export interface SpotPosition {
@@ -732,12 +733,14 @@ export interface SpotPosition {
   side: 'LONG'
   entryPrice: number
   quantity: number
-  costBasis: number       // USD spent
+  costBasis: number       // USD spent, including the buy fee
   entryTime: number
+  /** Opened by a simulated buy: must never be sold for real */
+  dryRun?: boolean
   orderId?: string
   currentPrice: number
-  unrealizedPnl: number
-  unrealizedPnlPercent: number
+  unrealizedPnl: number         // after the buy fee and the expected sell fee
+  unrealizedPnlPercent: number  // of costBasis, as a fraction (0.05 = 5%)
 }
 
 export interface MeanRevSignal {
@@ -761,15 +764,37 @@ export interface CoinbaseOrderResult {
   filledSize?: number
   filledValue?: number
   avgPrice?: number
+  totalFees?: number        // USD
   status?: string
   error?: string
+  clientOrderId?: string
+  /** Coinbase may have the order: look it up before sending another */
+  uncertain?: boolean
 }
 
-export interface CoinbaseAccountBalance {
-  currency: string
-  available: number
-  hold: number
-  total: number
+export interface CoinbaseOrderPreview {
+  ok: boolean
+  error?: string
+  total: number             // USD, including commission for a buy
+  commission: number        // USD
+}
+
+export interface CoinbaseFeeRates {
+  taker: number             // fraction, 0.009 = 0.9%
+  maker: number
+}
+
+export interface CoinbaseProduct {
+  baseIncrement: string
+  quoteIncrement: string
+  baseMinSize: number
+  quoteMinSize: number
+}
+
+export interface CoinbaseConnectionCheck {
+  ok: boolean
+  message: string
+  warnings: string[]
 }
 
 export interface CoinbaseCandle {

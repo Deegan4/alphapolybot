@@ -1,5 +1,7 @@
 import { BaseStrategy } from './BaseStrategy'
-import type { MeanRevConfig, SpotPosition, MeanRevSignal } from '@/types'
+import { loadSpotState, saveSpotState, type PendingSpotOrder } from './spotPositionStore'
+import { coinbaseClient, CoinbaseClient } from '@/services/api/CoinbaseClient'
+import type { CoinbaseOrderResult, MeanRevConfig, SpotPosition, MeanRevSignal } from '@/types'
 import { useSettingsStore } from '@/stores/settingsStore'
 import { activityLogger } from '@/services/trading/ActivityLogger'
 import { tradeLogger } from '@/services/trading/TradeLogger'
@@ -24,7 +26,16 @@ const DEFAULT_CONFIG: MeanRevConfig = {
   stopLossPercent: 0.03,
   takeProfitPercent: 0.02,
   maxHoldMs: 3_600_000,
+  takerFeeRate: 0.009,
 }
+
+/** How long Coinbase may take to list an order before we conclude it never arrived */
+const ORDER_LOOKUP_GRACE_MS = 120_000
+
+/** Leftovers worth less than this can't be sold (Coinbase's minimum order is about $1) */
+const DUST_USD = 1
+
+const FEE_SKIP_LOG_INTERVAL_MS = 10 * 60_000
 
 type MrSymbol = 'BTC' | 'ETH' | 'SOL'
 
@@ -49,6 +60,8 @@ type MrSymbol = 'BTC' | 'ETH' | 'SOL'
  *   Also: hard SL/TP checks, max hold time exit
  *
  * Execution: Coinbase Advanced Trade market orders via CoinbaseClient.
+ * Every order pays Coinbase's taker fee, so entries whose exit target can't cover the
+ * buy and sell fees are skipped, and all P&L (dry run too) is after fees.
  */
 export class MeanReversionStrategy extends BaseStrategy {
   name = 'Mean Reversion'
@@ -65,6 +78,15 @@ export class MeanReversionStrategy extends BaseStrategy {
 
   // Open spot positions
   private positions = new Map<MrSymbol, SpotPosition>()
+
+  // Live orders whose outcome is not known yet. A symbol with one gets no new order.
+  private pendingOrders = new Map<MrSymbol, PendingSpotOrder>()
+
+  // The account's own taker fee, once Coinbase has told us
+  private accountFeeRate: number | null = null
+
+  private scanning = false
+  private lastFeeSkipLog = new Map<MrSymbol, number>()
 
   // Per-symbol cooldown tracking
   private lastTradeTimes = new Map<MrSymbol, number>()
@@ -91,10 +113,20 @@ export class MeanReversionStrategy extends BaseStrategy {
     }
     this.mrConfig = { ...DEFAULT_CONFIG, ...persisted, ...config }
     this._config = { enabled: false, ...this.mrConfig }
+
+    const saved = loadSpotState()
+    for (const pos of saved.positions) this.positions.set(pos.symbol as MrSymbol, pos)
+    for (const order of saved.pending) this.pendingOrders.set(order.symbol as MrSymbol, order)
   }
 
   async initialize(): Promise<void> {
     this.log('Mean Reversion Strategy initialized')
+    const open = new Set([...this.positions.keys(), ...this.pendingOrders.keys()])
+    if (open.size > 0) {
+      activityLogger.logWarning(
+        `Mean Rev: ${[...open].join(', ')} still open from before the reload. Stop loss and take profit only work while Mean Reversion is on.`,
+      )
+    }
     this.setStatus('idle')
   }
 
@@ -107,6 +139,7 @@ export class MeanReversionStrategy extends BaseStrategy {
     // Ensure Coinbase credentials are hydrated before we need them.
     // App.tsx hydration is fire-and-forget, so re-push here as a safety net.
     await this.ensureCoinbaseCredentials()
+    await this.refreshFeeRate()
 
     // Bootstrap price buffers from Coinbase candles
     await this.bootstrapBuffers()
@@ -172,7 +205,7 @@ export class MeanReversionStrategy extends BaseStrategy {
 
   private handlePriceUpdate(update: BinancePriceUpdate): void {
     const symbol = update.symbol as MrSymbol
-    if (!this.isSymbolEnabled(symbol)) return
+    if (!this.isSymbolEnabled(symbol) && !this.positions.has(symbol)) return
 
     const buffer = this.priceBuffers.get(symbol) || []
     buffer.push(update.priceUSD)
@@ -187,8 +220,8 @@ export class MeanReversionStrategy extends BaseStrategy {
     const pos = this.positions.get(symbol)
     if (pos) {
       pos.currentPrice = update.priceUSD
-      pos.unrealizedPnl = (update.priceUSD - pos.entryPrice) * pos.quantity
-      pos.unrealizedPnlPercent = (update.priceUSD - pos.entryPrice) / pos.entryPrice
+      pos.unrealizedPnl = this.netProceeds(pos.quantity, update.priceUSD) - pos.costBasis
+      pos.unrealizedPnlPercent = pos.unrealizedPnl / pos.costBasis
     }
   }
 
@@ -198,12 +231,6 @@ export class MeanReversionStrategy extends BaseStrategy {
    */
   private async bootstrapBuffers(): Promise<void> {
     try {
-      const { coinbaseClient, CoinbaseClient } = await import('@/services/api/CoinbaseClient')
-      if (!coinbaseClient.hasCredentials()) {
-        this.log('No Coinbase credentials — skipping buffer bootstrap (will fill from live prices)')
-        return
-      }
-
       const symbols = this.getEnabledSymbols()
       for (const symbol of symbols) {
         try {
@@ -241,7 +268,6 @@ export class MeanReversionStrategy extends BaseStrategy {
         this.log('WARNING: Coinbase API credentials are empty — orders will fail. Check Settings.')
         return
       }
-      const { coinbaseClient } = await import('@/services/api/CoinbaseClient')
       if (!coinbaseClient.hasCredentials()) {
         coinbaseClient.setCredentials(coinbaseApiKey, coinbaseSecret)
         this.log('Coinbase credentials hydrated from settings store')
@@ -270,10 +296,7 @@ export class MeanReversionStrategy extends BaseStrategy {
       if (!this._enabled || this._status !== 'running') return
 
       try {
-        const { coinbaseClient, CoinbaseClient } = await import('@/services/api/CoinbaseClient')
-        if (!coinbaseClient.hasCredentials()) return
-
-        const symbols = this.getEnabledSymbols()
+        const symbols = this.getTrackedSymbols()
         for (const symbol of symbols) {
           try {
             const productId = CoinbaseClient.productId(symbol)
@@ -308,9 +331,11 @@ export class MeanReversionStrategy extends BaseStrategy {
 
   private async runScanCycle(): Promise<void> {
     if (!this._enabled || this._status !== 'running') return
+    if (this.scanning) return // waiting for an order to fill can outlast the scan interval
 
+    this.scanning = true
     try {
-      const symbols = this.getEnabledSymbols()
+      const symbols = this.getTrackedSymbols()
       if (symbols.length === 0) {
         this.log('Scan skipped: no symbols enabled (enable BTC/ETH/SOL in Settings)')
         return
@@ -318,6 +343,9 @@ export class MeanReversionStrategy extends BaseStrategy {
 
       for (const symbol of symbols) {
         if (!this._enabled) break
+
+        await this.settlePendingOrder(symbol)
+        if (this.pendingOrders.has(symbol)) continue
 
         const buffer = this.priceBuffers.get(symbol)
         if (!buffer || buffer.length < 5) {
@@ -329,6 +357,8 @@ export class MeanReversionStrategy extends BaseStrategy {
       }
     } catch (error) {
       this.logError('Scan cycle failed', error)
+    } finally {
+      this.scanning = false
     }
   }
 
@@ -348,7 +378,7 @@ export class MeanReversionStrategy extends BaseStrategy {
 
     const hasPosition = this.positions.has(symbol)
 
-    if (signal.action === 'buy' && !hasPosition) {
+    if (signal.action === 'buy' && !hasPosition && this.isSymbolEnabled(symbol)) {
       await this.handleBuySignal(symbol, signal)
     } else if ((signal.action === 'sell' || this.shouldForceExit(symbol)) && hasPosition) {
       await this.handleSellSignal(symbol, signal)
@@ -413,48 +443,100 @@ export class MeanReversionStrategy extends BaseStrategy {
   }
 
   // ==========================================
+  // FEES
+  // ==========================================
+
+  private get feeRate(): number {
+    return this.accountFeeRate ?? this.mrConfig.takerFeeRate
+  }
+
+  private async refreshFeeRate(): Promise<void> {
+    try {
+      if (!coinbaseClient.hasCredentials()) return
+      const rates = await coinbaseClient.getFeeRates()
+      if (rates) this.accountFeeRate = rates.taker
+    } catch (error) {
+      this.logError('Could not read Coinbase fees', error)
+    }
+  }
+
+  /** USD received for selling at this price, after the fee */
+  private netProceeds(quantity: number, price: number): number {
+    return quantity * price * (1 - this.feeRate)
+  }
+
+  /** Can the price reach our own exit target and still pay for the buy and the sell? */
+  private coversFees(symbol: MrSymbol, signal: MeanRevSignal): boolean {
+    const reversionTarget = signal.mean + this.mrConfig.exitZScore * signal.stdDev
+    const takeProfitTarget = signal.currentPrice * (1 + this.mrConfig.takeProfitPercent)
+    const expectedMove = Math.min(reversionTarget, takeProfitTarget) / signal.currentPrice - 1
+    const breakEvenMove = (1 + this.feeRate) / (1 - this.feeRate) - 1
+    if (expectedMove > breakEvenMove) return true
+
+    if (Date.now() - (this.lastFeeSkipLog.get(symbol) ?? 0) >= FEE_SKIP_LOG_INTERVAL_MS) {
+      this.lastFeeSkipLog.set(symbol, Date.now())
+      activityLogger.logInfo(
+        `Mean Rev skipped ${symbol}: expected move ${(expectedMove * 100).toFixed(2)}%, but Coinbase fees need ${(breakEvenMove * 100).toFixed(2)}% to break even`,
+      )
+    }
+    return false
+  }
+
+  // ==========================================
   // TRADE EXECUTION
   // ==========================================
 
   private async handleBuySignal(symbol: MrSymbol, signal: MeanRevSignal): Promise<void> {
+    if (this.pendingOrders.has(symbol)) return
+
     // Cooldown check
     const lastTrade = this.lastTradeTimes.get(symbol) || 0
     if (Date.now() - lastTrade < this.mrConfig.cooldownMs) return
 
+    const dryRun = useSettingsStore.getState().dryRun
+    const size = this.mrConfig.tradeSize
+
+    await this.refreshFeeRate()
+    if (!this.coversFees(symbol, signal)) return
+
     // RiskManager check (dynamic import to avoid circular deps)
     try {
       const { riskManager } = await import('@/services/trading/RiskManager')
-      const productId = `${symbol}-USD`
-      const validation = await riskManager.validateTrade(this.mrConfig.tradeSize, productId, 'Crypto Spot')
+      // Live orders spend Coinbase cash, not the Polymarket wallet
+      let coinbaseCash: number | undefined
+      if (!dryRun) {
+        const balance = await coinbaseClient.getBalance('USD')
+        if (balance === null) {
+          this.log(`${symbol}: could not read the Coinbase balance — not buying`)
+          return
+        }
+        coinbaseCash = balance
+      }
+      const validation = await riskManager.validateTrade(size, `${symbol}-USD`, 'Crypto Spot', coinbaseCash)
       if (!validation.allowed) {
         this.log(`RiskManager rejected ${symbol} buy: ${validation.reason}`)
         return
       }
     } catch (error) {
-      this.logError('RiskManager check failed', error)
+      this.logError('RiskManager check failed — not buying', error)
+      return
     }
 
-    const dryRun = useSettingsStore.getState().dryRun
+    this.lastTradeTimes.set(symbol, Date.now())
 
     if (dryRun) {
-      // Simulate buy
-      this.log(`[DRY RUN] BUY ${symbol} @ $${signal.currentPrice.toFixed(2)} (Z=${signal.zScore.toFixed(2)}, $${this.mrConfig.tradeSize})`)
-      const quantity = this.mrConfig.tradeSize / signal.currentPrice
-      this.positions.set(symbol, {
-        symbol,
-        side: 'LONG',
+      // Simulate buy. Like Coinbase, the fee comes out of the amount spent.
+      this.log(`[DRY RUN] BUY ${symbol} @ $${signal.currentPrice.toFixed(2)} (Z=${signal.zScore.toFixed(2)}, $${size})`)
+      this.openPosition(symbol, {
         entryPrice: signal.currentPrice,
-        quantity,
-        costBasis: this.mrConfig.tradeSize,
-        entryTime: Date.now(),
+        quantity: size / (1 + this.feeRate) / signal.currentPrice,
+        costBasis: size,
         currentPrice: signal.currentPrice,
-        unrealizedPnl: 0,
-        unrealizedPnlPercent: 0,
+        dryRun: true,
       })
-      this.lastTradeTimes.set(symbol, Date.now())
 
       activityLogger.logTrade(
-        `[DRY] Mean Rev BUY ${symbol} $${this.mrConfig.tradeSize.toFixed(2)} @ $${signal.currentPrice.toFixed(2)} (Z=${signal.zScore.toFixed(2)})`,
+        `[DRY] Mean Rev BUY ${symbol} $${size.toFixed(2)} @ $${signal.currentPrice.toFixed(2)} (Z=${signal.zScore.toFixed(2)})`,
         { symbol, zScore: signal.zScore, dryRun: true },
       )
       this.emit('tradePlaced', { symbol, side: 'BUY', signal, dryRun: true })
@@ -462,156 +544,250 @@ export class MeanReversionStrategy extends BaseStrategy {
     }
 
     // Live execution via Coinbase
-    try {
-      const { coinbaseClient, CoinbaseClient } = await import('@/services/api/CoinbaseClient')
-      const productId = CoinbaseClient.productId(symbol)
-      const result = await coinbaseClient.placeMarketOrder(productId, 'BUY', this.mrConfig.tradeSize)
-
-      if (!result.success) {
-        this.logError(`${symbol} BUY failed: ${result.error}`)
-        activityLogger.logError(`Mean Rev ${symbol} BUY failed: ${result.error}`)
-        return
-      }
-
-      // Fetch fill details
-      const orderDetails = result.orderId
-        ? await coinbaseClient.getOrder(result.orderId)
-        : result
-
-      const fillPrice = orderDetails.avgPrice || signal.currentPrice
-      const filledQty = orderDetails.filledSize || (this.mrConfig.tradeSize / fillPrice)
-
-      this.positions.set(symbol, {
-        symbol,
-        side: 'LONG',
-        entryPrice: fillPrice,
-        quantity: filledQty,
-        costBasis: this.mrConfig.tradeSize,
-        entryTime: Date.now(),
-        orderId: result.orderId,
-        currentPrice: signal.currentPrice,
-        unrealizedPnl: 0,
-        unrealizedPnlPercent: 0,
-      })
-      this.lastTradeTimes.set(symbol, Date.now())
-
-      activityLogger.logTrade(
-        `Mean Rev BUY ${symbol} $${this.mrConfig.tradeSize.toFixed(2)} @ $${fillPrice.toFixed(2)} (Z=${signal.zScore.toFixed(2)})`,
-        { symbol, orderId: result.orderId, zScore: signal.zScore },
-      )
-
-      tradeLogger.logEntry({
-        marketId: productId,
-        conditionId: productId,
-        question: `Mean Reversion: ${symbol}-USD`,
-        outcomes: ['LONG', 'FLAT'],
-        strategy: 'meanrev',
-        side: 'BUY',
-        outcome: 'LONG',
-        marketPrice: fillPrice,
-        kellyFraction: 0,                       // fixed-size spot entries, no Kelly
-        kellyBetSize: this.mrConfig.tradeSize,
-        actualBetSize: this.mrConfig.tradeSize,
-        orderId: result.orderId,
-        orderType: 'MARKET',
-        fillPrice,
-        filledSize: filledQty,
-        success: true,
-        modelProbability: signal.confidence,
-      })
-
-      // Record trade execution (no realized PnL on BUY — only on SELL)
-      try {
-        const { riskManager } = await import('@/services/trading/RiskManager')
-        riskManager.recordTradeResult(true, 0)
-      } catch { /* best effort */ }
-
-      this.emit('tradePlaced', { symbol, side: 'BUY', signal, result })
-    } catch (error) {
-      this.logError(`${symbol} BUY execution error`, error)
+    const preview = await coinbaseClient.previewMarketOrder(CoinbaseClient.productId(symbol), 'BUY', size)
+    if (!preview.ok) {
+      this.logError(`${symbol} BUY not sent, Coinbase would refuse it: ${preview.error}`)
+      activityLogger.logError(`Mean Rev ${symbol} BUY not sent, Coinbase would refuse it: ${preview.error}`)
+      return
     }
+    await this.sendOrder(symbol, 'BUY', size, signal)
   }
 
   private async handleSellSignal(symbol: MrSymbol, signal: MeanRevSignal): Promise<void> {
     const pos = this.positions.get(symbol)
-    if (!pos) return
+    if (!pos || this.pendingOrders.has(symbol)) return
 
-    const dryRun = useSettingsStore.getState().dryRun
-    const pnl = (signal.currentPrice - pos.entryPrice) * pos.quantity
-    const holdTimeMs = Date.now() - pos.entryTime
     const exitReason = this.getExitReason(symbol, signal)
+    const dryRunMode = useSettingsStore.getState().dryRun
 
-    if (dryRun) {
-      this.log(`[DRY RUN] SELL ${symbol} @ $${signal.currentPrice.toFixed(2)} (${exitReason}, PnL $${pnl.toFixed(2)})`)
-      this.recordTrade(pnl, pos.costBasis, holdTimeMs)
+    // A simulated position is only ever closed on paper, whatever the mode is now
+    if (pos.dryRun ?? dryRunMode) {
+      const pnl = this.netProceeds(pos.quantity, signal.currentPrice) - pos.costBasis
+      this.log(`[DRY RUN] SELL ${symbol} @ $${signal.currentPrice.toFixed(2)} (${exitReason}, PnL $${pnl.toFixed(2)} after fees)`)
+      this.recordTrade(pnl, pos.costBasis, Date.now() - pos.entryTime)
       this.positions.delete(symbol)
+      this.saveState()
 
       activityLogger.logTrade(
-        `[DRY] Mean Rev SELL ${symbol} @ $${signal.currentPrice.toFixed(2)} (${exitReason}, PnL $${pnl.toFixed(2)})`,
+        `[DRY] Mean Rev SELL ${symbol} @ $${signal.currentPrice.toFixed(2)} (${exitReason}, PnL $${pnl.toFixed(2)} after fees)`,
         { symbol, pnl, exitReason, dryRun: true },
       )
       this.emit('tradePlaced', { symbol, side: 'SELL', signal, pnl, exitReason, dryRun: true })
       return
     }
 
-    // Live sell via Coinbase
-    try {
-      const { coinbaseClient, CoinbaseClient } = await import('@/services/api/CoinbaseClient')
-      const productId = CoinbaseClient.productId(symbol)
-      const result = await coinbaseClient.placeMarketOrder(productId, 'SELL', pos.quantity)
-
-      if (!result.success) {
-        this.logError(`${symbol} SELL failed: ${result.error}`)
-        activityLogger.logError(`Mean Rev ${symbol} SELL failed: ${result.error}`)
-        return
-      }
-
-      const orderDetails = result.orderId
-        ? await coinbaseClient.getOrder(result.orderId)
-        : result
-
-      const exitPrice = orderDetails.avgPrice || signal.currentPrice
-      const realizedPnl = (exitPrice - pos.entryPrice) * pos.quantity
-
-      this.recordTrade(realizedPnl, pos.costBasis, holdTimeMs)
-      this.positions.delete(symbol)
-
-      activityLogger.logTrade(
-        `Mean Rev SELL ${symbol} @ $${exitPrice.toFixed(2)} (${exitReason}, PnL $${realizedPnl.toFixed(2)})`,
-        { symbol, orderId: result.orderId, pnl: realizedPnl, exitReason },
-      )
-
-      tradeLogger.logEntry({
-        marketId: productId,
-        conditionId: productId,
-        question: `Mean Reversion: ${symbol}-USD`,
-        outcomes: ['LONG', 'FLAT'],
-        strategy: 'meanrev',
-        side: 'SELL',
-        outcome: 'FLAT',
-        marketPrice: exitPrice,
-        kellyFraction: 0,
-        kellyBetSize: pos.costBasis,
-        actualBetSize: pos.costBasis,
-        orderId: result.orderId,
-        orderType: 'MARKET',
-        fillPrice: exitPrice,
-        filledSize: pos.quantity,
-        success: true,
-        modelProbability: signal.confidence,
-        pnlUSD: realizedPnl,
-      })
-
-      // Record with RiskManager
-      try {
-        const { riskManager } = await import('@/services/trading/RiskManager')
-        riskManager.recordTradeResult(realizedPnl >= 0, realizedPnl)
-      } catch { /* best effort */ }
-
-      this.emit('tradePlaced', { symbol, side: 'SELL', signal, result, pnl: realizedPnl, exitReason })
-    } catch (error) {
-      this.logError(`${symbol} SELL execution error`, error)
+    if (dryRunMode) {
+      this.log(`${symbol}: exit signal (${exitReason}) on a real position, but Dry Run is on — not selling`)
+      return
     }
+
+    await this.sendOrder(symbol, 'SELL', pos.quantity, signal, exitReason)
+  }
+
+  /** Send a live market order and follow it until its outcome is known */
+  private async sendOrder(
+    symbol: MrSymbol, side: 'BUY' | 'SELL', size: number, signal: MeanRevSignal, exitReason?: string,
+  ): Promise<void> {
+    const order: PendingSpotOrder = {
+      symbol,
+      side,
+      productId: CoinbaseClient.productId(symbol),
+      clientOrderId: crypto.randomUUID(),
+      placedAt: Date.now(),
+      price: signal.currentPrice,
+      confidence: signal.confidence,
+      exitReason,
+    }
+
+    // Written down before it is sent, so a reload can't lose track of it
+    this.pendingOrders.set(symbol, order)
+    if (!this.saveState() && side === 'BUY') {
+      this.pendingOrders.delete(symbol)
+      activityLogger.logError(`Mean Rev ${symbol} BUY not sent: this browser can't save the position`)
+      return
+    }
+
+    try {
+      const { riskManager } = await import('@/services/trading/RiskManager')
+      riskManager.recordTradeAttempt()
+    } catch { /* best effort */ }
+
+    const result = await coinbaseClient.placeMarketOrder(order.productId, side, size, order.clientOrderId)
+    if (!result.success && !result.uncertain) {
+      this.pendingOrders.delete(symbol)
+      this.saveState()
+      this.logError(`${symbol} ${side} failed: ${result.error}`)
+      activityLogger.logError(`Mean Rev ${symbol} ${side} failed: ${result.error}`)
+      return
+    }
+    if (result.uncertain) {
+      activityLogger.logWarning(`Mean Rev ${symbol} ${side}: no clear answer from Coinbase (${result.error}). Checking before doing anything else.`)
+    } else {
+      order.orderId = result.orderId
+      this.saveState()
+    }
+
+    await this.settlePendingOrder(symbol)
+  }
+
+  /** Find out what happened to an unfinished order. Leaves it pending if that is still unclear. */
+  private async settlePendingOrder(symbol: MrSymbol): Promise<void> {
+    const pending = this.pendingOrders.get(symbol)
+    if (!pending) return
+
+    const order = pending.orderId
+      ? await coinbaseClient.waitForOrder(pending.orderId)
+      : await coinbaseClient.findOrder(pending.productId, pending.clientOrderId, pending.placedAt)
+
+    if (order === null) {
+      if (Date.now() - pending.placedAt < ORDER_LOOKUP_GRACE_MS) return
+      this.pendingOrders.delete(symbol)
+      this.saveState()
+      activityLogger.logWarning(`Mean Rev ${symbol} ${pending.side} never reached Coinbase. Nothing was traded.`)
+      return
+    }
+    if (!order.success) {
+      this.log(`${symbol} ${pending.side}: order status unknown (${order.error}), checking again next scan`)
+      return
+    }
+    if (order.orderId && !pending.orderId) {
+      pending.orderId = order.orderId
+      this.saveState()
+    }
+    if (!CoinbaseClient.isOrderFinal(order)) return
+
+    this.pendingOrders.delete(symbol)
+    if (!order.filledSize || !order.filledValue) {
+      this.saveState()
+      activityLogger.logError(`Mean Rev ${symbol} ${pending.side} ended as ${order.status} without a fill${order.error ? `: ${order.error}` : ''}`)
+      return
+    }
+    // Both save positions and the cleared order in one write
+    if (pending.side === 'BUY') await this.applyBuyFill(symbol, pending, order)
+    else await this.applySellFill(symbol, pending, order)
+  }
+
+  private async applyBuyFill(symbol: MrSymbol, pending: PendingSpotOrder, order: CoinbaseOrderResult): Promise<void> {
+    const quantity = order.filledSize ?? 0
+    const filledValue = order.filledValue ?? 0
+    const fee = order.totalFees ?? 0
+    const fillPrice = order.avgPrice || filledValue / quantity
+    const costBasis = filledValue + fee
+
+    this.openPosition(symbol, {
+      entryPrice: fillPrice,
+      quantity,
+      costBasis,
+      entryTime: pending.placedAt,
+      orderId: order.orderId,
+      currentPrice: fillPrice,
+      dryRun: false,
+    })
+
+    activityLogger.logTrade(
+      `Mean Rev BUY ${symbol} $${costBasis.toFixed(2)} @ $${fillPrice.toFixed(2)} (fee $${fee.toFixed(2)})`,
+      { symbol, orderId: order.orderId, fee },
+    )
+    this.logOrder(pending, order, { outcome: 'LONG', price: fillPrice, betSize: costBasis })
+
+    // No realized PnL on BUY — only on SELL
+    await this.recordRiskResult(true, 0)
+    this.emit('tradePlaced', { symbol, side: 'BUY', result: order })
+  }
+
+  private async applySellFill(symbol: MrSymbol, pending: PendingSpotOrder, order: CoinbaseOrderResult): Promise<void> {
+    const pos = this.positions.get(symbol)
+    if (!pos) {
+      this.saveState()
+      return
+    }
+
+    const soldQty = order.filledSize ?? 0
+    const filledValue = order.filledValue ?? 0
+    const fee = order.totalFees ?? 0
+    const exitPrice = order.avgPrice || filledValue / soldQty
+
+    // A partial fill keeps the rest open, with its share of the cost
+    const remaining = pos.quantity - soldQty
+    const keepsRest = remaining * exitPrice >= DUST_USD
+    const soldCost = keepsRest ? pos.costBasis * (soldQty / pos.quantity) : pos.costBasis
+    const pnl = filledValue - fee - soldCost
+
+    if (keepsRest) {
+      pos.quantity = remaining
+      pos.costBasis -= soldCost
+    } else {
+      this.positions.delete(symbol)
+    }
+    this.saveState()
+
+    this.recordTrade(pnl, soldCost, Date.now() - pos.entryTime)
+    activityLogger.logTrade(
+      `Mean Rev SELL ${symbol} @ $${exitPrice.toFixed(2)} (${pending.exitReason}, PnL $${pnl.toFixed(2)} after fees)`,
+      { symbol, orderId: order.orderId, pnl, fee, exitReason: pending.exitReason },
+    )
+    this.logOrder(pending, order, { outcome: 'FLAT', price: exitPrice, betSize: soldCost, pnl })
+
+    await this.recordRiskResult(pnl >= 0, pnl)
+    this.emit('tradePlaced', { symbol, side: 'SELL', result: order, pnl, exitReason: pending.exitReason })
+  }
+
+  private logOrder(
+    pending: PendingSpotOrder,
+    order: CoinbaseOrderResult,
+    fill: { outcome: 'LONG' | 'FLAT'; price: number; betSize: number; pnl?: number },
+  ): void {
+    tradeLogger.logEntry({
+      marketId: pending.productId,
+      conditionId: pending.productId,
+      question: `Mean Reversion: ${pending.productId}`,
+      outcomes: ['LONG', 'FLAT'],
+      strategy: 'meanrev',
+      side: pending.side,
+      outcome: fill.outcome,
+      marketPrice: pending.price,
+      kellyFraction: 0,                       // fixed-size spot entries, no Kelly
+      kellyBetSize: fill.betSize,
+      actualBetSize: fill.betSize,
+      orderId: order.orderId,
+      orderType: 'MARKET',
+      fillPrice: fill.price,
+      filledSize: order.filledSize,
+      success: true,
+      modelProbability: pending.confidence,
+      pnlUSD: fill.pnl,
+      dryRun: false,
+    })
+  }
+
+  private async recordRiskResult(success: boolean, pnl: number): Promise<void> {
+    try {
+      const { riskManager } = await import('@/services/trading/RiskManager')
+      riskManager.recordTradeResult(success, pnl)
+    } catch { /* best effort */ }
+  }
+
+  private openPosition(
+    symbol: MrSymbol,
+    fill: Pick<SpotPosition, 'entryPrice' | 'quantity' | 'costBasis' | 'currentPrice' | 'dryRun'> & Partial<SpotPosition>,
+  ): void {
+    const unrealizedPnl = this.netProceeds(fill.quantity, fill.currentPrice) - fill.costBasis
+    this.positions.set(symbol, {
+      symbol,
+      side: 'LONG',
+      entryTime: Date.now(),
+      unrealizedPnl,
+      unrealizedPnlPercent: unrealizedPnl / fill.costBasis,
+      ...fill,
+    })
+    this.saveState()
+  }
+
+  private saveState(): boolean {
+    return saveSpotState({
+      positions: [...this.positions.values()],
+      pending: [...this.pendingOrders.values()],
+    })
   }
 
   // ==========================================
@@ -672,6 +848,11 @@ export class MeanReversionStrategy extends BaseStrategy {
     if (this.mrConfig.enableEth) symbols.push('ETH')
     if (this.mrConfig.enableSol) symbols.push('SOL')
     return symbols
+  }
+
+  /** Symbols to watch: the enabled ones, plus any we still hold or have an order for */
+  private getTrackedSymbols(): MrSymbol[] {
+    return [...new Set([...this.getEnabledSymbols(), ...this.positions.keys(), ...this.pendingOrders.keys()])]
   }
 
   // ==========================================

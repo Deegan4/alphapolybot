@@ -117,6 +117,22 @@ describe('RiskManager', () => {
     expect(result.riskCode).toBe('INSUFFICIENT_BALANCE')
   })
 
+  it('measures a Coinbase trade against Coinbase cash, not the Polymarket wallet', () => {
+    mockWalletState.balance = 0
+    expect(rm.validateTrade(10, 'BTC-USD', 'Crypto Spot').allowed).toBe(false)
+    expect(rm.validateTrade(10, 'BTC-USD', 'Crypto Spot', 100).allowed).toBe(true)
+
+    mockWalletState.balance = 1000
+    expect(rm.validateTrade(10, 'BTC-USD', 'Crypto Spot', 5).allowed).toBe(false)
+  })
+
+  it('does not read a small Coinbase balance as a drawdown of the wallet', () => {
+    mockWalletState.balance = 1000
+    rm.validateTrade(10)
+    expect(rm.validateTrade(10, 'BTC-USD', 'Crypto Spot', 100).allowed).toBe(true)
+    expect(rm.getStatus().emergencyStopped).toBe(false)
+  })
+
   it('rejects when balance is below minimum', () => {
     mockWalletState.balance = 4 // below minBalanceForTrade (5)
     mockWalletState.buyingPower = 4

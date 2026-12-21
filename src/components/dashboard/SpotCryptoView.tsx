@@ -148,7 +148,7 @@ export const SpotCryptoView: React.FC = () => {
             }`}
           >
             {stats.avgPnlPercent >= 0 ? '+' : ''}
-            {stats.avgPnlPercent.toFixed(1)}%
+            {(stats.avgPnlPercent * 100).toFixed(1)}%
           </div>
         </div>
 
@@ -163,7 +163,7 @@ export const SpotCryptoView: React.FC = () => {
             }`}
           >
             {stats.bestPosition >= 0 ? '+' : ''}
-            {stats.bestPosition.toFixed(1)}%
+            {(stats.bestPosition * 100).toFixed(1)}%
           </div>
         </div>
 
@@ -178,7 +178,7 @@ export const SpotCryptoView: React.FC = () => {
             }`}
           >
             {stats.worstPosition >= 0 ? '+' : ''}
-            {stats.worstPosition.toFixed(1)}%
+            {(stats.worstPosition * 100).toFixed(1)}%
           </div>
         </div>
       </div>
@@ -258,7 +258,7 @@ export const SpotCryptoView: React.FC = () => {
                 >
                   {/* Symbol */}
                   <div className="text-agent-cyan font-semibold text-sm font-mono">
-                    {pos.symbol}
+                    {pos.symbol}{pos.dryRun && <span className="text-agent-text-muted text-xs font-normal"> dry</span>}
                   </div>
                   {/* Entry */}
                   <div className="text-agent-text-muted text-sm font-mono tabular-nums text-right">
@@ -291,7 +291,7 @@ export const SpotCryptoView: React.FC = () => {
                     }`}
                   >
                     {pos.unrealizedPnlPercent >= 0 ? '+' : ''}
-                    {pos.unrealizedPnlPercent.toFixed(1)}%
+                    {(pos.unrealizedPnlPercent * 100).toFixed(1)}%
                   </div>
                   {/* Hold Time */}
                   <div className="text-agent-text-muted text-sm font-mono text-right">
