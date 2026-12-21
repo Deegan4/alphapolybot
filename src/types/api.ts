@@ -410,6 +410,8 @@ export interface BtcUpDownConfig {
   useLLMConfirmation: boolean  // Use LLM to verify signals on hourly+ windows (default false)
   /** Dry run only: invent a market when none is live, to exercise the pipeline (default on; the hosted runner turns it off) */
   syntheticDryRun?: boolean
+  /** Pause between scans in ms (default 1000). Without the live book feed every scan reads books over REST, so scan slower */
+  scanPauseMs?: number
 }
 
 export interface MicroMomentumConfig {

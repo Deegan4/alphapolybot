@@ -7,6 +7,8 @@ export default defineConfig({
   resolve: { alias: { '@': path.resolve(__dirname, './src') } },
   // Never inline VITE_* values from a stray .env into the bundle
   envDir: false,
+  // Same Binance.US stream as the app, on the standard port: hosts often block 9443
+  define: { 'import.meta.env.VITE_BINANCE_WS_URL': JSON.stringify('wss://stream.binance.us') },
   ssr: { noExternal: true, target: 'node' },
   build: {
     ssr: 'src/server/main.ts',

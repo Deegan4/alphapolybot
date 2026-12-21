@@ -50,9 +50,10 @@ async function main(): Promise<void> {
 
   const { tradingService, riskManager, positionLifecycleManager, activityLogger, tradeLogger } = await import('@/services/trading')
   const { btcSignalRecorder, confidenceReport } = await import('@/services/trading/BtcSignalRecorder')
+  const { getRequestMetrics } = await import('@/services/api/requestThrottle')
   const { indexedDBService } = await import('@/services/storage')
   const { strategyManager } = await import('@/services/strategies')
-  const { rtdsService, binanceWSService } = await import('@/services/realtime')
+  const { binanceWSService } = await import('@/services/realtime')
   if (!tradingService.isDryRun()) throw new Error('Trading service is not in dry run; refusing to start')
 
   await indexedDBService.initialize()
@@ -66,7 +67,8 @@ async function main(): Promise<void> {
   const btc = strategyManager.getBtcUpDownStrategy()
   const meanRev = strategyManager.getMeanRevStrategy()
   // An invented market would fill the record with trades that mean nothing
-  btc.setBtcConfig({ syntheticDryRun: false })
+  // and with no live book feed, scanning every second hits the exchange's rate limit
+  btc.setBtcConfig({ syntheticDryRun: false, scanPauseMs: 5_000 })
   if (snapshot) meanRev.restorePositions(snapshot.spotPositions)
   const spotResults: SpotResult[] = snapshot?.spotResults ?? []
   meanRev.on('tradePlaced', (_event, data) => {
@@ -88,6 +90,7 @@ async function main(): Promise<void> {
     const risk = riskManager.getStatus()
     const { total, resolved } = btcSignalRecorder.getCounts()
     const limits = btc.getEntryLimits()
+    const exchange = getRequestMetrics().gateway
     const priceAge = config.coins.map(c => {
       const p = binanceWSService.getCachedPrice(c)
       return { c, age: p ? Math.round((now - p.timestamp) / 1000) : null }
@@ -98,7 +101,7 @@ async function main(): Promise<void> {
       halted: risk.emergencyStopped ? { reason: risk.emergencyReason ?? 'risk limit', resumesAt: (haltedAt ?? now) + resumeMs } : null,
       feeds: [
         { name: 'Binance.US prices', ok: binanceWSService.isConnected(), detail: priceAge.map(p => `${p.c} ${p.age == null ? 'no price yet' : `${p.age}s ago`}`).join(', ') },
-        { name: 'Polymarket prices', ok: rtdsService.isConnected(), detail: 'Backup source for coin prices' },
+        { name: 'Polymarket US requests', ok: exchange.pausedUntil <= now, detail: `${exchange.rateLimited} rate-limited since start` },
       ],
       strategies: running().map(s => ({ name: s.name, status: s.status })),
       results: running().map(s => {
@@ -150,7 +153,6 @@ async function main(): Promise<void> {
   // ── Feeds and strategies ──
   const connectFeeds = async () => {
     if (!binanceWSService.isConnected()) await binanceWSService.connect()
-    if (!rtdsService.isConnected() && await rtdsService.connect()) rtdsService.subscribeCryptoPrices(config.coins)
   }
   // Mean Reversion only listens to the live prices if they were up when it started
   let startedWithPrices = false

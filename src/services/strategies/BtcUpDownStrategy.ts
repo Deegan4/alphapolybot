@@ -532,8 +532,8 @@ export class BtcUpDownStrategy extends BaseStrategy {
   private scheduleNextScan(): void {
     if (!this._enabled || this._status !== 'running') return
 
-    // Always scan every 1s for maximum speed
-    const intervalMs = 1_000
+    // Scan every 1s for maximum speed, unless configured slower (no live book feed)
+    const intervalMs = this.btcConfig.scanPauseMs ?? 1_000
     this.scanTimeout = window.setTimeout(async () => {
       await this.runScanCycle()
       this.scheduleNextScan()

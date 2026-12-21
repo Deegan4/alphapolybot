@@ -13,7 +13,7 @@
 | LLM Prediction (`llm-prediction`) | Only with `OPENROUTER_API_KEY` | Each analysis costs money |
 | Microstructure Momentum | No | Its signal needs the exchange's live order-book feed, which needs an API key |
 
-Without the live order-book feed, Up/Down positions are held until their window ends.
+Without the live order-book feed, Up/Down positions are held until their window ends, and the server scans every 5 seconds instead of every second to stay under the exchange's rate limit.
 
 ## Settings
 
